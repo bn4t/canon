@@ -83,12 +83,13 @@ export function ProjectsHost({ s }: { s: State }) {
   return null
 }
 
-function Dialog({ title, sub, onClose, wide, children, foot }: { title: string; sub?: string; onClose: () => void; wide?: boolean; children: React.ReactNode; foot?: React.ReactNode }) {
-  useEffect(() => { const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }; addEventListener('keydown', esc); return () => removeEventListener('keydown', esc) }, [onClose])
+/** `busy`: a switch is under way, so Escape and the backdrop leave it be. An Escape a popover inside already handled doesn't close it either. */
+function Dialog({ title, sub, onClose, wide, busy, children, foot }: { title: string; sub?: string; onClose: () => void; wide?: boolean; busy?: boolean; children: React.ReactNode; foot?: React.ReactNode }) {
+  useEffect(() => { const esc = (e: KeyboardEvent) => { if (e.key === 'Escape' && !e.defaultPrevented && !busy) onClose() }; addEventListener('keydown', esc); return () => removeEventListener('keydown', esc) }, [onClose, busy])
   return (
-    <div className="overlay pj-overlay" onMouseDown={onClose}>
+    <div className="overlay pj-overlay" onMouseDown={() => { if (!busy) onClose() }}>
       <div className={'palette pj' + (wide ? ' wide' : '')} role="dialog" aria-label={title} onMouseDown={e => e.stopPropagation()}>
-        <div className="pj-h"><div className="grow"><h2>{title}</h2>{sub && <p className="small muted">{sub}</p>}</div><button className="x" aria-label="Close" onClick={onClose}>×</button></div>
+        <div className="pj-h"><div className="grow"><h2>{title}</h2>{sub && <p className="small muted">{sub}</p>}</div><button className="x" aria-label="Close" disabled={busy} onClick={onClose}>×</button></div>
         <div className="pj-b">{children}</div>
         {foot && <div className="pj-f">{foot}</div>}
       </div>
@@ -104,7 +105,7 @@ function Switcher({ onClose, onNew }: { onClose: () => void; onNew: () => void }
   const run = (what: string, f: () => Promise<unknown>) => async () => { setBusy(what); setErr(''); try { await f() } catch (e) { setErr(msg(e)) } setBusy('') }
   const remove = (p: ProjectInfo) => run('remove', async () => { await post('/api/projects/remove', { db: p.db }); setConfirm(''); await load(); showToast(`Moved “${p.title}” to the Trash`) })()
   return (
-    <Dialog title="Projects" sub="Every project on this Mac. Each is its own file, with its own research and backups." onClose={onClose} wide
+    <Dialog title="Projects" sub="Every project on this Mac. Each is its own file, with its own research and backups." onClose={onClose} wide busy={!!busy}
       foot={<><button className="btn ghost" disabled={!!busy} onClick={run('file', openFile)}><Icon name="import" size={14} />{busy === 'file' ? 'Opening…' : 'Open a project file…'}</button><span className="grow" />
         <button className="btn pri" onClick={onNew}><Icon name="plus" size={14} />New project…</button></>}>
       {err && <div className="err">{err}</div>}
@@ -154,6 +155,7 @@ function NewProject({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const create = async () => {
+    if (busy) return // Enter in the title while it's already creating
     setBusy(true); setErr('')
     try {
       const records = templateById(tpl).build({ title: title.trim() || 'Untitled project' })
@@ -162,8 +164,8 @@ function NewProject({ onClose }: { onClose: () => void }) {
     } catch (e) { setErr(msg(e)); setBusy(false) }
   }
   return (
-    <Dialog title="New project" sub="It opens in this window. This project stays as it is, a click away in Projects." onClose={onClose} wide
-      foot={<><span className="grow" /><button className="btn ghost" onClick={onClose}>Cancel</button><button className="btn pri" disabled={busy} onClick={create}>{busy ? 'Creating…' : 'Create project'}</button></>}>
+    <Dialog title="New project" sub="It opens in this window. This project stays as it is, a click away in Projects." onClose={onClose} wide busy={busy}
+      foot={<><span className="grow" /><button className="btn ghost" disabled={busy} onClick={onClose}>Cancel</button><button className="btn pri" disabled={busy} onClick={create}>{busy ? 'Creating…' : 'Create project'}</button></>}>
       <label className="field"><span className="lbl">Title</span>
         <input className="f pj-name" autoFocus value={tpl === 'sample' ? 'Low Tide at Merrow' : title} disabled={tpl === 'sample'} placeholder="Untitled project" onChange={e => setTitle(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') create() }} /></label>
       <div className="field"><span className="lbl">Start from</span><TemplatePicker value={tpl} onChange={setTpl} sample /></div>
@@ -176,10 +178,10 @@ function Duplicate({ s, onClose }: { s: State; onClose: () => void }) {
   const [title, setTitle] = useState(`${project(s).title} copy`)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
-  const go1 = async () => { setBusy(true); setErr(''); try { await switchVia('/api/projects/duplicate', { title: title.trim() || `${project(s).title} copy` }) } catch (e) { setErr(msg(e)); setBusy(false) } }
+  const go1 = async () => { if (busy) return; setBusy(true); setErr(''); try { await switchVia('/api/projects/duplicate', { title: title.trim() || `${project(s).title} copy` }) } catch (e) { setErr(msg(e)); setBusy(false) } }
   return (
-    <Dialog title="Duplicate this project" sub="A full copy, research files included, that opens in its place. This one stays as it is." onClose={onClose}
-      foot={<><span className="grow" /><button className="btn ghost" onClick={onClose}>Cancel</button><button className="btn pri" disabled={busy} onClick={go1}>{busy ? 'Copying…' : 'Duplicate and open'}</button></>}>
+    <Dialog title="Duplicate this project" sub="A full copy, research files included, that opens in its place. This one stays as it is." onClose={onClose} busy={busy}
+      foot={<><span className="grow" /><button className="btn ghost" disabled={busy} onClick={onClose}>Cancel</button><button className="btn pri" disabled={busy} onClick={go1}>{busy ? 'Copying…' : 'Duplicate and open'}</button></>}>
       <label className="field"><span className="lbl">Title of the copy</span>
         <input className="f pj-name" autoFocus value={title} onChange={e => setTitle(e.target.value)} onFocus={e => e.target.select()} onKeyDown={e => { if (e.key === 'Enter') go1() }} /></label>
       {err && <div className="err">{err}</div>}

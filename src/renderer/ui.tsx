@@ -24,13 +24,20 @@ export function useJob() {
   const [busy, setBusy] = useState('')
   const [err, setErr] = useState('')
   const ctl = useRef<AbortController>(undefined)
+  // The last run, so a failed or disappointing one can be tried again with one click.
+  const last = useRef<{ label: string; fn: (signal: AbortSignal, progress: (l: string) => void) => Promise<void> }>(undefined)
   const run = async (label: string, fn: (signal: AbortSignal, progress: (l: string) => void) => Promise<void>) => {
+    if (ctl.current && !ctl.current.signal.aborted && busy) return // one at a time: a second click while working does nothing
+    last.current = { label, fn }
     setBusy(label); setErr('')
-    ctl.current = new AbortController()
-    try { await fn(ctl.current.signal, setBusy) } catch (e) { if (!ctl.current.signal.aborted) setErr(String(e).replace(/^Error: /, '')) }
-    setBusy('')
+    const c = ctl.current = new AbortController()
+    // Steps ("Reading Ines Calder…") show under the job's own label, so it stays clear what is being worked on.
+    const progress = (l: string) => { if (!c.signal.aborted) setBusy(l === label ? label : `${label.replace(/…$/, '')} · ${l.charAt(0).toLowerCase() + l.slice(1)}`) }
+    try { await fn(c.signal, progress) } catch (e) { if (!c.signal.aborted) setErr(String(e).replace(/^Error: /, '')) }
+    if (ctl.current === c) setBusy('')
   }
-  return { busy, err, setErr, run, stop: () => ctl.current?.abort() }
+  const retry = () => { if (last.current) void run(last.current.label, last.current.fn) }
+  return { busy, err, setErr, run, retry, canRetry: () => !!last.current, stop: () => { ctl.current?.abort(); setBusy('') } }
 }
 
 export function JobStatus({ job }: { job: ReturnType<typeof useJob> }) {
@@ -38,7 +45,7 @@ export function JobStatus({ job }: { job: ReturnType<typeof useJob> }) {
   return (
     <div className="stack">
       {job.busy && <div className="busy"><span className="spinner" />{job.busy}<button className="btn sm ghost" onClick={job.stop}>Stop</button></div>}
-      {job.err && <div className="err">{job.err}<button className="x" aria-label="Dismiss" onClick={() => job.setErr('')}>×</button></div>}
+      {job.err && <div className="err"><span className="grow">{job.err}</span>{job.canRetry() && <button className="btn sm" onClick={job.retry}>Try again</button>}<button className="x" aria-label="Dismiss" onClick={() => job.setErr('')}>×</button></div>}
     </div>
   )
 }
@@ -52,6 +59,7 @@ const at = (o: unknown, path: string) => path.split('.').reduce<unknown>((x, k) 
 
 /** What a proposal changes, one row per field: where, what it says now, what it would say. */
 export function changeRows(s: State, p: Proposal): { where: string; before?: string; after: string }[] {
+  if (p.op === 'delete') return [{ where: 'Delete', before: nameOf(s, p.id) || p.id || '', after: '' }]
   if (p.op === 'edit') return [{ where: `${nameOf(s, p.id) || 'Scene'} › Text`, before: p.find, after: p.replace || '' }]
   if (p.op === 'create') {
     const d = (p.data || {}) as Record<string, unknown>
@@ -72,8 +80,10 @@ export function changeRows(s: State, p: Proposal): { where: string; before?: str
 }
 
 /** Canon changes from the assistant: tick what you want, then apply. Nothing changes before that. */
-export function ProposedChanges({ s, items, onChange, title = 'Proposed changes', applyLabel, onApplied, note }: {
+export function ProposedChanges({ s, items, onChange, title = 'Proposed changes', applyLabel, onApplied, note, onRetry, busy }: {
   s: State; items: Proposal[]; onChange: (items: Proposal[]) => void; title?: string; applyLabel?: (n: number) => string; onApplied?: (ps: Proposal[]) => void; note?: ReactNode
+  /** Ask again for different suggestions in place of the ones not applied. */
+  onRetry?: () => void; busy?: boolean
 }) {
   const [off, setOff] = useState<Set<Proposal>>(new Set())
   if (!items.length) return null
@@ -111,6 +121,7 @@ export function ProposedChanges({ s, items, onChange, title = 'Proposed changes'
       {open.length > 0 && <div className="changes-foot">
         <button className="btn sm pri" disabled={!picked.length} onClick={apply}>{applyLabel ? applyLabel(picked.length) : picked.length === 1 ? 'Apply 1 change' : `Apply ${picked.length} changes`}</button>
         <button className="btn sm ghost" onClick={() => onChange(items.filter(p => isApplied(s, p)))}>Discard</button>
+        {onRetry && <><span className="grow" /><button className="btn sm ghost" disabled={busy} title="Ask for different suggestions" onClick={onRetry}><Icon name="refresh" size={13} />Try again</button></>}
       </div>}
     </div>
   )
@@ -250,26 +261,58 @@ export function Toast() {
   )
 }
 
-/** A small popover anchored to its trigger (portaled and fixed, so scroll containers can't clip it); closes on outside click, Escape or scroll. */
-export function Popover({ trigger, children, className = '' }: { trigger: (open: () => void) => ReactNode; children: (close: () => void) => ReactNode; className?: string }) {
-  const [open, setOpen] = useState(false)
+const MENU_ITEMS = '.menu-item, .assist-item, [role=menuitem]'
+/** A small popover anchored to its trigger (portaled and fixed, so scroll containers can't clip it); closes on outside click, Escape or scroll.
+ *  Keyboard: focus moves in on open, ↑/↓ move between items, and focus goes back to the trigger on close. */
+export function Popover({ trigger, children, className = '', initialOpen = false }: { trigger: (open: () => void) => ReactNode; children: (close: () => void) => ReactNode; className?: string; initialOpen?: boolean }) {
+  const [open, setOpen] = useState(initialOpen)
   const ref = useRef<HTMLSpanElement>(null)
   const pop = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ top: number; left: number }>()
   useEffect(() => {
     if (!open) return
-    const off = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node) && !pop.current?.contains(e.target as Node)) setOpen(false) }
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false) }
-    const scroll = (e: Event) => { if (!pop.current?.contains(e.target as Node)) setOpen(false) }
-    addEventListener('mousedown', off); addEventListener('keydown', esc); addEventListener('scroll', scroll, true)
-    return () => { removeEventListener('mousedown', off); removeEventListener('keydown', esc); removeEventListener('scroll', scroll, true) }
+    const el = pop.current
+    let restore = true
+    if (el && !el.contains(document.activeElement)) el.querySelector<HTMLElement>('input, button:not(:disabled)')?.focus({ preventScroll: true })
+    const off = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node) && !el?.contains(e.target as Node)) { restore = false; setOpen(false) } }
+    const key = (e: KeyboardEvent) => {
+      // Only the topmost popover answers (a picker inside a popover is portaled after it).
+      const pops = document.querySelectorAll('.pop')
+      if (!el || pops[pops.length - 1] !== el) return
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); setOpen(false); return } // a dialog underneath stays open
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+      const t = e.target as HTMLElement
+      if (!el.contains(t) || t.matches('input, textarea, select')) return // fields keep their own arrows (a picker moves its own selection)
+      const items = [...el.querySelectorAll<HTMLElement>(MENU_ITEMS)].filter(x => !(x as HTMLButtonElement).disabled)
+      if (!items.length) return
+      e.preventDefault()
+      const i = items.indexOf(document.activeElement as HTMLElement)
+      items[e.key === 'ArrowDown' ? (i + 1) % items.length : i <= 0 ? items.length - 1 : i - 1].focus()
+    }
+    const scroll = (e: Event) => { if (!el?.contains(e.target as Node)) { restore = false; setOpen(false) } }
+    addEventListener('mousedown', off); addEventListener('keydown', key, true); addEventListener('scroll', scroll, true)
+    return () => {
+      removeEventListener('mousedown', off); removeEventListener('keydown', key, true); removeEventListener('scroll', scroll, true)
+      // Back to the trigger, unless what the popover did put focus somewhere else (a field it opened).
+      const a = document.activeElement
+      if (restore && (!a || a === document.body || el?.contains(a))) ref.current?.querySelector<HTMLElement>('button, a[href], input, [tabindex]')?.focus({ preventScroll: true })
+    }
   }, [open])
   useLayoutEffect(() => {
     if (!open || !ref.current || !pop.current) { setPos(undefined); return }
-    const r = ref.current.getBoundingClientRect(), w = pop.current.offsetWidth, h = pop.current.offsetHeight
-    const left = className.includes('right') ? r.right - w : className.includes('center') ? r.left + r.width / 2 - w / 2 : r.left
-    const top = r.bottom + 6 + h > innerHeight - 8 && r.top - 6 - h > 8 ? r.top - 6 - h : r.bottom + 6
-    setPos({ top: Math.max(8, Math.min(top, innerHeight - h - 8)), left: Math.max(8, Math.min(left, innerWidth - w - 8)) })
+    const el = pop.current
+    const place = () => {
+      if (!ref.current) return
+      const r = ref.current.getBoundingClientRect(), w = el.offsetWidth, h = el.offsetHeight
+      const left = className.includes('right') ? r.right - w : className.includes('center') ? r.left + r.width / 2 - w / 2 : r.left
+      const top = r.bottom + 6 + h > innerHeight - 8 && r.top - 6 - h > 8 ? r.top - 6 - h : r.bottom + 6
+      setPos({ top: Math.max(8, Math.min(top, innerHeight - h - 8)), left: Math.max(8, Math.min(left, innerWidth - w - 8)) })
+    }
+    place()
+    // Content that grows (a filter's results, a step inside) is placed again, so it can't run off-screen.
+    const ro = new ResizeObserver(place)
+    ro.observe(el)
+    return () => ro.disconnect()
   }, [open, className])
   return <span ref={ref} className={'pop-anchor ' + className}>{trigger(() => setOpen(o => !o))}
     {open && createPortal(<div ref={pop} className="pop" style={{ position: 'fixed', top: pos?.top ?? -9999, left: pos?.left ?? -9999 }}>{children(() => setOpen(false))}</div>, document.body)}</span>
@@ -342,6 +385,7 @@ export const toggle = <T,>(list: T[], v: T) => (list.includes(v) ? list.filter(x
 export const Diff = ({ parts }: { parts: Part[] }) => <>{parts.map((p, i) => p.t === 'eq' ? <span key={i}>{p.s}</span> : p.t === 'del' ? <del key={i}>{p.s}</del> : <ins key={i}>{p.s}</ins>)}</>
 
 const ICONS: Record<string, string> = {
+  refresh: 'M19 8a8 8 0 1 0 1 6M19 3v5h-5',
   write: 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4',
   board: 'M4 5h6v6H4zM14 5h6v6h-6zM4 15h6v4H4zM14 15h6v4h-6z',
   research: 'M5 4h9l5 5v11H5zM14 4v5h5M8.5 13h7M8.5 16.5h5',

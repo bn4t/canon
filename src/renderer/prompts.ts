@@ -2,9 +2,10 @@ import {
   type State, type Story, type Scene, type Entity, type Fact, type Question, type Proposal, type Message, type Kind,
   project, stories, events, plainFacts, entities, scenesOf, list, get, nameOf, eventCode, uid, typeDef, typesOf, position, readerLearns,
   guidesFor, bannedPhrases, notesFor, nextAt, newScene, newFact, newQuestion, newEntityData, sceneRef, type GuideKind,
-  flowOf, sectionsOf, sectionNumber, chapterOf, partOf, type Section,
+  flowOf, sectionsOf, sectionNumber, chapterOf, partOf, type Section, allScenes, researchOf, questionsAbout, newSection, newNote, newResearch, nextOrder,
 } from './store.ts'
 import { sha256 } from './ai.ts'
+import { APP_GUIDE } from './guide.ts'
 
 const section = (title: string, body: string) => (body.trim() ? `\n\n# ${title}\n\n${body.trim()}` : '')
 const bullets = (xs: string[]) => xs.filter(Boolean).map(x => `- ${x}`).join('\n')
@@ -73,16 +74,77 @@ function guideText(s: State, scopes: string[], kind: GuideKind, skipProjectStyle
   return scopes.flatMap(sc => guidesFor(s, sc, kind).filter(g => !(skipProjectStyle && sc === 'project'))).map(g => (kind === 'rule' ? `- ${g.text}` : `## ${g.title}\n\n${g.text}`)).join(kind === 'rule' ? '\n' : '\n\n')
 }
 
+const clip = (t: string, n: number) => { const x = t.trim().replace(/\s+/g, ' '); return x.length > n ? x.slice(0, n) + '…' : x }
+
+/** One entity for the digest: every filled field (each kept short), so a suggestion knows the whole sheet, not its first six lines.
+ * (entityText stays as it is: drafts hash their inputs, and changing it would mark every drafted scene as changed.) */
+function entityBrief(s: State, e: Entity, full: boolean) {
+  if (full) return entityText(s, e)
+  const def = typeDef(s, e.type)
+  const fields = Object.entries(e.fields).filter(([, v]) => v?.trim()).map(([k, v]) => `${def.fields.find(f => f.key === k)?.label || k}: ${clip(v, 240)}`)
+  const rel = e.relations.map(r => `${nameOf(s, r.to)}${r.label ? ` (${r.label})` : ''}`).filter(Boolean)
+  return [`## ${e.name} [${e.id}] · ${def.one}${e.aliases.length ? ` · also: ${e.aliases.join(', ')}` : ''}`, e.summary, ...fields,
+    rel.length ? `Related: ${rel.join(', ')}` : '', e.notes.trim() ? `Notes: ${clip(e.notes, 300)}` : ''].filter(Boolean).join('\n')
+}
+
+/** The author's own guidance on how the work should read: project and story style guides and rules. Assist prompts carry it so suggestions sound like the book. */
+function authorGuidance(s: State) {
+  const scoped = (scope: string) => ['style', 'rule'].flatMap(k => guidesFor(s, scope, k as GuideKind))
+  const all = [...scoped('project').map(g => ({ g, where: '' })), ...stories(s).flatMap(st => scoped(`story:${st.id}`).map(g => ({ g, where: ` (for “${st.title}”)` })))]
+  return all.map(({ g, where }) => g.use === 'rule' ? `- Rule${where}: ${g.text.trim()}` : `## ${g.title}${where}\n${clip(g.text, 1500)}`).join('\n\n')
+}
+
 /** A compact overview of the whole canon with record ids, for assistant-style prompts. */
 export function canonDigest(s: State, full = false) {
+  const castNames = (sc: Scene) => sc.cast.map(id => nameOf(s, id)).filter(Boolean)
   return section('Project', projectBlock(s))
-    + section('Entities', entities(s).map(e => entityText(s, e, full)).join('\n\n'))
+    + section('Background (the author’s notes on the world; structured canon below overrides it)', project(s).background)
+    + section('How the author wants it written', authorGuidance(s))
+    + section('Entities', entities(s).map(e => entityBrief(s, e, full)).join('\n\n'))
     + section('Timeline (events, world order)', eventsBlock(s))
     + section('Facts and who knows them', factsDigest(s))
-    + section('Stories (reading order)', stories(s).map((st, i) => `${i + 1}. ${st.title} [${st.id}] · ${st.form}${st.pov ? ` · POV ${nameOf(s, st.pov)}` : ''}: ${st.premise}\n${scenesOf(s, st.id).map((sc, j) => `   ${j + 1}. ${sc.title} [${sc.id}]: ${sc.card}`).join('\n')}`).join('\n'))
+    + section('Stories (reading order)', stories(s).map((st, i) => `${i + 1}. ${st.title} [${st.id}] · ${st.form}${st.pov ? ` · POV ${nameOf(s, st.pov)}` : ''}: ${st.premise}\n${scenesOf(s, st.id).map((sc, j) => `   ${j + 1}. ${sc.title} [${sc.id}]${castNames(sc).length ? ` (with ${castNames(sc).join(', ')})` : ''}: ${sc.card}`).join('\n')}`).join('\n'))
     + section('Questions', list(s, 'question').filter(q => !q.dismissed).map(q => `- [${q.id}] ${qLine(q)}`).join('\n'))
-    + section('Project rules', guideText(s, ['project'], 'rule'))
 }
+
+const part = (title: string, body: string) => (body.trim() ? `\n\n${title}:\n${body.trim()}` : '')
+
+/** Everything the canon says around one record: what a suggestion about it has to agree with.
+ * An entity brings its whole sheet, who it relates to (both ways), what it knows, the scenes it is in, its research, voice and open questions. */
+export function focusBlock(s: State, id: string): string {
+  const r = s.recs[id]
+  if (!r) return ''
+  const sceneLine = (sc: Scene) => `- ${sceneRef(s, sc)} “${sc.title}” in ${nameOf(s, sc.story)}${sc.card ? `: ${sc.card}` : ''}`
+  const qs = (rid: string) => questionsAbout(s, rid).filter(q => !q.dismissed).map(q => `- ${qLine(q)}`).join('\n')
+  if (r.kind === 'entity') {
+    const back = entities(s).filter(x => x.id !== id && x.relations.some(rel => rel.to === id))
+    const near = [...new Set([...r.relations.map(rel => rel.to), ...back.map(x => x.id)])].map(k => get(s, k, 'entity')).filter(Boolean) as Entity[]
+    const research = researchOf(s, id).map(x => `- ${x.title}${x.text.trim() ? `: ${clip(x.text, 800)}` : ''}${!x.text.trim() && x.clip ? `: ${clip(x.clip, 500)}` : ''}`)
+    return entityText(s, r)
+      + part('Point of view of', stories(s).filter(st => st.pov === id).map(st => `- ${st.title}: ${st.premise}`).join('\n'))
+      + part('Appears in these scenes', allScenes(s).filter(sc => sc.cast.includes(id)).map(sceneLine).join('\n'))
+      + part('How others relate to them', back.map(x => `- ${x.name}: ${x.relations.filter(rel => rel.to === id).map(rel => rel.label || 'related').join(', ')}`).join('\n'))
+      + part('What they know', knowledgeBlock(s, id))
+      + part('Voice and rules for them', guidesFor(s, `entity:${id}`).map(g => `- ${g.title}: ${g.text}`).join('\n'))
+      + part('Research about them', research.join('\n'))
+      + part('Open questions about them', qs(id))
+      + (near.length ? part('The people, places and things around them', near.map(x => entityText(s, x, false)).join('\n\n')) : '')
+  }
+  if (r.kind === 'fact') {
+    const who = Object.entries(r.knows).filter(([, c]) => c.state).map(([k, c]) => `- ${nameOf(s, k)}: ${KSAY(c)}${c.from ? ` (from ${nameOf(s, c.from)})` : ''}`)
+    return (r.at !== undefined ? eventsBlock(s, [r.id]) : `${r.text} [${r.id}]${r.detail ? `: ${r.detail}` : ''}`)
+      + part('Who knows it', who.join('\n'))
+      + part('Scenes that show it', allScenes(s).filter(sc => sc.links[id]).map(sc => sceneLine(sc) + (sc.links[id] === 'on' ? ' (on the page)' : ' (felt)')).join('\n'))
+      + part('Open questions about it', qs(id))
+  }
+  if (r.kind === 'story') return storyOutline(s, r) + part('Guides for this story', guidesFor(s, `story:${r.id}`).map(g => `- ${g.title}: ${clip(g.text, 600)}`).join('\n')) + part('Open questions about it', qs(id))
+  if (r.kind === 'scene') return `Scene ${sceneLine(r).slice(2)}\n${cardBlock(s, r)}` + part('Cast', r.cast.map(k => get(s, k, 'entity')).filter(Boolean).map(x => entityText(s, x as Entity, false)).join('\n\n')) + part('Text (opening)', clip(r.prose, 2500))
+  if (r.kind === 'section') return `${secName(s, r)} of ${nameOf(s, r.story)}${r.synopsis ? `: ${r.synopsis}` : ''}`
+  return `${nameOf(s, id)} [${id}]`
+}
+
+/** For a retry: what was offered already, so the next round is different. */
+const notAgain = (xs: string[]) => section('Already suggested (the author wants different ideas: do not repeat these or near variants)', bullets(xs.map(x => clip(x, 300))))
 
 // ---------------- proposals ----------------
 
@@ -110,13 +172,17 @@ export function normalizeProposal(s: State, p: Proposal): Proposal {
     fact: { ...newFact() },
     guide: { use: 'rule', scope: 'project', title: 'Rule', text: '' },
     scene: { ...newScene('', 0) },
+    story: { title: 'Untitled story', order: nextOrder(stories(s)), form: 'prose', premise: '', beats: [] },
+    section: { ...newSection('', 0) },
+    note: { ...newNote('', { by: 'ai' }) },
+    research: { ...newResearch() },
   }
   if (p.kind === 'fact') { if (d.event) d.at = nextAt(s); delete d.event }
   const data = { ...defaults[p.kind], ...d }
-  if (p.kind === 'scene') { // place after the given scene using a fractional order
-    const scs = scenesOf(s, String(data.story))
-    const i = scs.findIndex(x => x.id === data.after)
-    const a = i >= 0 ? scs[i].order : 0, b = scs[i + 1]?.order ?? a + 2
+  if (p.kind === 'scene' || p.kind === 'section') { // place after the given scene or heading (or at the end) using a fractional order
+    const flow = flowOf(s, String(data.story))
+    const i = data.after ? flow.findIndex(x => x.id === data.after) : p.kind === 'section' ? flow.length - 1 : -1
+    const a = i >= 0 ? flow[i].order : (flow[0]?.order ?? 1) - 1, b = flow[i + 1]?.order ?? a + 2
     data.order = (a + b) / 2
     delete data.after
   }
@@ -127,12 +193,13 @@ export function parseProposals(s: State, text: string): Proposal[] {
   const block = text.match(/```(?:proposals|json)?\s*(\[[\s\S]*?\])\s*```/)
   const raw = block ? block[1] : text.trim().startsWith('[') ? text.trim() : ''
   if (!raw) return []
-  try { return (JSON.parse(raw) as Proposal[]).filter(p => p && ['update', 'create', 'edit'].includes(p.op)).map(p => normalizeProposal(s, p)) } catch { return [] }
+  try { return (JSON.parse(raw) as Proposal[]).filter(p => p && ['update', 'create', 'edit', 'delete'].includes(p.op)).map(p => normalizeProposal(s, p)) } catch { return [] }
 }
 export const stripProposals = (text: string) => text.replace(/```(?:proposals|json)?\s*\[[\s\S]*?\]\s*```/g, '').trim()
 
 /** Human summary of a proposal for cards. */
 export function describe(s: State, p: Proposal) {
+  if (p.op === 'delete') return { title: `Delete “${nameOf(s, p.id) || p.id}”`, body: '' }
   if (p.op === 'edit') return { title: `Edit in “${nameOf(s, p.id)}”`, body: `${p.find} → ${p.replace}` }
   if (p.op === 'create') {
     const d = p.data as Record<string, string>
@@ -236,11 +303,21 @@ export function deriveCard(s: State, story: Story, scene: Scene) {
   }
 }
 
+// ---------------- assist prompts: the task and what it is about; the model looks up the rest ----------------
+// Each carries `offline`: the context written out, for a model that can't call functions (see complete()).
+
+/** The records a task is about: where the model starts reading. */
+function about(s: State, ids: string[]) {
+  return section('About', ids.filter(id => s.recs[id]).map(id => `- ${s.recs[id].kind === 'entity' ? typeDef(s, (s.recs[id] as Entity).type).one : s.recs[id].kind} “${nameOf(s, id) || 'untitled'}” [${id}]`).join('\n'))
+}
+const LOOK = 'You have functions to read any record in full (read), find where something is mentioned (search) and see what exists (list). Look up everything the task depends on before you answer: the records involved, what they connect to (people, scenes, events, who knows what), and the author\'s guides. Ground every point in what you read; never guess at canon you have not looked at.'
+const offline = (s: State, ids: string[] = []) => () => canonDigest(s, true) + ids.filter(id => s.recs[id]).map(id => section(`About ${nameOf(s, id)}`, focusBlock(s, id))).join('')
+
 export function critiqueScene(s: State, story: Story, scene: Scene) {
-  const { system } = buildScene(s, story, scene)
   return {
-    system: system + '\n\nYou are now an editor, not the writer. Critique the scene against its card, the project, the style guide, the voice and the knowledge boundaries. Be specific and brief; skip praise. Reply with JSON only: [{"topic":"card|voice|pacing|canon|style|knowledge","text":"the problem and the smallest fix","quote":"exact short quote from the scene, or empty"}], at most 6 items, most important first.',
-    prompt: sceneContext(s, story, scene) + section('Scene card', cardBlock(s, scene)) + section('Scene text', scene.prose),
+    system: `You are an editor reading one scene of a work of fiction. Critique it against its card, the story around it, the project's style guides and rules, the characters' voices, and the knowledge boundaries (what the point-of-view character knows at this point). For each "Must land" item on the card that the text doesn't deliver yet, add a "card" note naming it and where it could land. ${LOOK} Be specific and brief; skip praise. Reply with JSON only: [{"topic":"card|voice|pacing|canon|style|knowledge","text":"the problem and the smallest fix","quote":"exact short quote from the scene, or empty"}], at most 6 items, most important first.`,
+    prompt: about(s, [scene.id, story.id]) + section('Scene card', cardBlock(s, scene)) + section('Scene text', scene.prose),
+    offline: () => buildScene(s, story, scene).system + sceneContext(s, story, scene),
   }
 }
 
@@ -249,31 +326,33 @@ export function continuityCheck(s: State, story: Story) {
   const custom = list(s, 'guide').filter(g => g.use === 'check').map(g => g.text).join('\n\n')
   return {
     system: (custom || 'Review the prose for continuity errors, knowledge leaks, inconsistent details and canon violations.')
-      + '\n\nAll project knowledge is included in the message; you cannot read files.'
+      + `\n\n${LOOK} Check the prose against the sheets of everyone and everything in it, the events and who knows them as of each scene, and the other stories.`
       + '\n\nOutput format (overrides any format above): reply with a JSON array only. Problems in the prose: {"severity":"critical|error|warning|note","scene":<scene number>,"quote":"<short exact quote>","problem":"<what is wrong and which canon it breaks>","fix":"<smallest fix>"}. Problems in the canon itself (two records that contradict each other, a gap in cause and effect): {"canon":"hole|contradiction","problem":"","about":["record ids"]}. Reply [] if there are no problems.',
-    prompt: canonDigest(s, true) + section('Background', project(s).background)
-      + section(`Story under review: ${story.title}`, scs.map((sc, i) => `[Scene ${i + 1}: ${sc.title}]\n${sc.prose}`).join('\n\n')),
+    prompt: about(s, [story.id]) + section(`Story under review: ${story.title}`, scs.map((sc, i) => `[Scene ${i + 1}: ${sc.title} [${sc.id}]]\n${sc.prose}`).join('\n\n')),
+    offline: offline(s),
   }
 }
 
 // ---------------- the feedback loop: questions ----------------
 
-const assist = (task: string) => `You help an author craft a work of fiction (one or more connected stories). The author decides; you propose. ${task}`
+const assist = (task: string) => `You help an author craft a work of fiction (one or more connected stories). The author decides; you propose. ${task}\n\n${LOOK}`
 
 export function questionOptions(s: State, q: Question) {
   return {
-    system: assist(`Offer distinct ways to resolve a ${q.type === 'question' ? 'open question' : q.type === 'hole' ? 'plot hole' : 'contradiction'} that fit the canon and the project. Each option comes with the proposals that would write it into the canon. Reply with JSON only.\n\n${proposalFormat(s)}`),
-    prompt: canonDigest(s) + section('Background', project(s).background)
-      + section('To resolve', `${q.text}\nAbout: ${q.about.map(id => `${nameOf(s, id)} [${id}]`).join(', ') || 'the whole project'}`)
+    system: assist(`Offer distinct ways to resolve a ${q.type === 'question' ? 'open question' : q.type === 'hole' ? 'plot hole' : 'contradiction'} that fit the canon and the project. Ground each option in what the canon establishes about the records involved, and say how it plays in the stories. Each option comes with the proposals that would write it into the canon. Reply with JSON only.\n\n${proposalFormat(s)}`),
+    prompt: section('To resolve', `${q.text} [${q.id}]`) + about(s, q.about)
+      + (q.options.length ? notAgain(q.options.map(o => `${o.title}: ${o.detail}`)) : '')
       + section('Reply format', '[{"title": "short option name", "detail": "one or two sentences: what happens and what it does for the story", "proposal": {one proposal, or omit if it needs no canon change}}] with exactly 3 options'),
+    offline: offline(s, q.about),
   }
 }
 
 /** After the author decides, turn the decision into canon changes. */
 export function resolveQuestion(s: State, q: Question) {
   return {
-    system: assist(`The author has resolved a question about their canon. Propose the smallest set of canon changes that write the decision in: field updates, new facts or events, knowledge changes, guide rules. Skip anything already true. Reply with a JSON array of proposals only (may be empty).\n\n${proposalFormat(s)}`),
-    prompt: canonDigest(s, true) + section('Question', `${q.text}\nAbout: ${q.about.map(id => `${nameOf(s, id)} [${id}]`).join(', ')}`) + section('Decision', q.answer),
+    system: assist(`The author has resolved a question about their canon. Propose the smallest set of canon changes that write the decision in: field updates, new facts or events, knowledge changes, guide rules. Read the records first and skip anything already true. Reply with a JSON array of proposals only (may be empty).\n\n${proposalFormat(s)}`),
+    prompt: section('Question', `${q.text} [${q.id}]`) + about(s, q.about) + section('Decision', q.answer),
+    offline: offline(s, q.about),
   }
 }
 
@@ -281,35 +360,39 @@ export interface FoundQ { kind: 'question' | 'hole' | 'contradiction'; text: str
 /** Look for plot holes, contradictions and open questions; across the canon, or around one record. */
 export function findProblems(s: State, focusId?: string) {
   const rec = focusId ? s.recs[focusId] : undefined
-  const focus = !rec ? '' : rec.kind === 'entity' ? entityText(s, rec) : rec.kind === 'fact' ? (rec.at !== undefined ? eventsBlock(s, [rec.id]) : `${rec.text}: ${rec.detail}`) : rec.kind === 'story' ? storyOutline(s, rec) : ''
   return {
-    system: assist(`Find the weakest points ${rec ? 'around one part of the canon' : 'in the canon'}: plot holes (an effect without a cause, a choice that is too convenient, motivation that doesn't hold), contradictions (two records that can't both be true), and open questions the reader will ask that the canon doesn't answer. At most 5, most important first. Skip anything already listed under Questions. For each, offer 2-3 concrete resolutions; each comes with one proposal that writes it into the canon. Reply with JSON only: [{"kind":"hole|contradiction|question","text":"the problem, one or two sentences","about":["record ids"],"options":[{"title":"","detail":"","proposal":{...}}]}].\n\n${proposalFormat(s)}`),
-    prompt: canonDigest(s) + section('Background', project(s).background) + (focus ? section('Focus on this', focus) : ''),
+    system: assist(`Find the weakest points ${rec ? 'around one part of the canon' : 'in the canon'}: plot holes (an effect without a cause, a choice that is too convenient, motivation that doesn't hold), contradictions (two records that can't both be true), and open questions the reader will ask that the canon doesn't answer. ${rec ? 'Read it and everything it touches.' : 'Survey the whole canon: list what exists and read what matters.'} At most 5, most important first. Skip anything already raised as a question (list them). For each, offer 2-3 concrete resolutions; each comes with one proposal that writes it into the canon. Reply with JSON only: [{"kind":"hole|contradiction|question","text":"the problem, one or two sentences","about":["record ids"],"options":[{"title":"","detail":"","proposal":{...}}]}].\n\n${proposalFormat(s)}`),
+    prompt: rec ? about(s, [rec.id]) : section('Scope', 'The whole project.'),
+    offline: offline(s, rec ? [rec.id] : []),
   }
 }
 
-export function suggestScenes(s: State, story: Story) {
+export function suggestScenes(s: State, story: Story, avoid: string[] = []) {
   return {
-    system: assist(`Propose up to 4 new scene cards that the story is missing: uncovered beats, events with no scene that shows them, setups for later payoffs, or quieter scenes the story needs before its turns. Reply with a JSON array of proposals only.\n\n${proposalFormat(s)}`),
-    prompt: canonDigest(s) + section('Story to extend', storyOutline(s, story) + `\nStory id: ${story.id}`),
+    system: assist(`Propose up to 4 new scene cards that the story is missing: uncovered beats, events with no scene that shows them, setups for later payoffs, or quieter scenes the story needs before its turns. Read the story's outline, its point-of-view character and what they know, the events, and the people and places it uses. Each card must fit the premise and the POV's knowledge at that point, use existing people and places by name, and say concretely what happens and what changes. Reply with a JSON array of proposals only.\n\n${proposalFormat(s)}`),
+    prompt: section('Story to extend', `${story.title} [${story.id}]`) + (avoid.length ? notAgain(avoid) : ''),
+    offline: offline(s, [story.id, ...(story.pov ? [story.pov] : [])]),
   }
 }
 
-export function fillGaps(s: State, e: Entity, only?: string) {
+export function fillGaps(s: State, e: Entity, only?: string, avoid: string[] = []) {
   const def = typeDef(s, e.type)
   const empty = def.fields.filter(f => (only ? f.key === only : !e.fields[f.key]?.trim())).map(f => `${f.key} (${f.label}${f.hint ? `: ${f.hint}` : ''})`)
   return {
     system: assist(only
-      ? `Offer 3 distinct values for one field of a ${def.one.toLowerCase()}, each consistent with the canon. Reply with a JSON array of 3 update proposals for that field only; "why" says what each choice does for the story.\n\n${proposalFormat(s)}`
-      : `Fill the empty fields of one ${def.one.toLowerCase()} from what the canon already implies (the background, the notes, other entities, events). Only propose a value when the canon supports it; mark inventions in "why". Also propose a one-sentence "summary" if it's empty or weak. Reply with a JSON array of update proposals only.\n\n${proposalFormat(s)}`),
-    prompt: canonDigest(s) + section('Background', project(s).background) + section('Entity', entityText(s, e)) + section(only ? 'Field' : 'Empty fields', empty.join('\n') || 'none; suggest improvements to thin fields instead'),
+      ? `Offer 3 distinct values for one field of a ${def.one.toLowerCase()}, each consistent with the canon: the rest of the sheet, the scenes they are in, what they know and the people around them. Write in the register of the sheet's other fields. Reply with a JSON array of 3 update proposals for that field only; "why" says what each choice does for the story.\n\n${proposalFormat(s)}`
+      : `Fill the empty fields of one ${def.one.toLowerCase()} from what the canon already implies (the background, the notes, other entities, events, the scenes it is in). Only propose a value when the canon supports it; mark inventions in "why". Also propose a one-sentence "summary" if it's empty or weak. Reply with a JSON array of update proposals only.\n\n${proposalFormat(s)}`),
+    prompt: about(s, [e.id]) + section(only ? 'Field' : 'Empty fields', empty.join('\n') || 'none; suggest improvements to thin fields instead') + (avoid.length ? notAgain(avoid) : ''),
+    offline: offline(s, [e.id]),
   }
 }
 
-export function draftEntity(s: State, type: string, idea: string) {
+/** `existing`: the sheet being drafted, when the author describes one that already exists (it may be named in scenes, related, known about). */
+export function draftEntity(s: State, type: string, idea: string, existing?: string) {
   return {
-    system: assist(`Draft one new ${type} for the canon from the author's idea, consistent with the project. Reply with a JSON array containing one create proposal (kind "entity", type "${type}") with name, summary and as many fields as the idea supports.\n\n${proposalFormat(s)}`),
-    prompt: canonDigest(s) + section('Idea', idea),
+    system: assist(`Draft one ${existing ? '' : 'new '}${type} for the canon from the author's idea, consistent with the project${existing ? ' and with how the stories already use it' : ''}. Reply with a JSON array containing one create proposal (kind "entity", type "${type}") with name, summary and as many fields as the idea supports. Use the field keys listed for its type.\n\n${proposalFormat(s)}`),
+    prompt: (existing ? about(s, [existing]) : '') + section('Idea', idea),
+    offline: offline(s, existing ? [existing] : []),
   }
 }
 
@@ -317,15 +400,16 @@ export function projectFromBackground(s: State) {
   const p = project(s)
   const empty = (['logline', 'thesis'] as const).filter(k => !p[k])
   return {
-    system: assist(`Extract the project's core parameters from the author's background notes. Reply with a JSON array of proposals: one update {"op":"update","id":"project","set":{${empty.map(k => `"${k}": "one sentence"`).join(', ')}}} if any of those fields are empty, plus up to 3 guide creates (kind "style", scope "project") for tone, motifs and writing conventions the notes state. Use the notes' own words.\n\n${proposalFormat(s)}`),
+    system: `You help an author craft a work of fiction. Extract the project's core parameters from the author's background notes. Reply with a JSON array of proposals: one update {"op":"update","id":"project","set":{${empty.map(k => `"${k}": "one sentence"`).join(', ')}}} if any of those fields are empty, plus up to 3 guide creates (kind "style", scope "project") for tone, motifs and writing conventions the notes state. Use the notes' own words.\n\n${proposalFormat(s)}`,
     prompt: section('Background', p.background) + section('Existing project guides', guidesFor(s, 'project').map(g => `${g.title}: ${g.text.slice(0, 200)}`).join('\n')),
   }
 }
 
-export function suggestFacts(s: State) {
+export function suggestFacts(s: State, avoid: string[] = []) {
   return {
-    system: assist(`Find dramatic-irony facts the canon is missing: secrets, misbeliefs, things the reader learns before or after a character. Reply with a JSON array of up to 5 create proposals (kind "fact", event false) with "knows" for the relevant characters.\n\n${proposalFormat(s)}`),
-    prompt: canonDigest(s, true) + section('Background', project(s).background),
+    system: assist(`Find dramatic-irony facts the canon is missing: secrets, misbeliefs, things the reader learns before or after a character. Read the characters, the events and the existing facts first. Reply with a JSON array of up to 5 create proposals (kind "fact", event false) with "knows" for the relevant characters.\n\n${proposalFormat(s)}`),
+    prompt: section('Scope', 'The whole project.') + (avoid.length ? notAgain(avoid) : ''),
+    offline: offline(s),
   }
 }
 
@@ -343,15 +427,31 @@ export function interviewSystem(s: State, e: Entity, asOf?: string) {
 
 export function discoveries(s: State, e: Entity, messages: Message[]) {
   return {
-    system: assist(`From an interview transcript with a character, extract what's NEW: details, motives, secrets or relationships that aren't in the canon yet. Propose them as updates to the character's fields (append to existing text rather than replacing it), new facts, or open questions. Skip anything already in the canon. Reply with a JSON array of proposals only (may be empty).\n\n${proposalFormat(s)}`),
-    prompt: section('Character', entityText(s, e)) + section('Canon', canonDigest(s))
-      + section('Transcript', messages.map(m => `${m.role === 'user' ? 'Author' : e.name}: ${m.text}`).join('\n\n')),
+    system: assist(`From an interview transcript with a character, extract what's NEW: details, motives, secrets or relationships that aren't in the canon yet. Read the character's sheet and what it connects to first. Propose them as updates to the character's fields (append to existing text rather than replacing it), new facts, or open questions. Skip anything already in the canon. Reply with a JSON array of proposals only (may be empty).\n\n${proposalFormat(s)}`),
+    prompt: about(s, [e.id]) + section('Transcript', messages.map(m => `${m.role === 'user' ? 'Author' : e.name}: ${m.text}`).join('\n\n')),
+    offline: offline(s, [e.id]),
   }
 }
 
-export function directorSystem(s: State, context: string) {
-  return assist(`You are the writing assistant: the author's collaborator inside Canon. Answer questions about the canon, brainstorm, critique, and propose concrete changes. Be brief and specific. When a change would help, end your reply with a fenced \`\`\`proposals block containing a JSON array of proposals. To change prose, use "edit" proposals: the author sees them as tracked changes in the text. When you notice a plot hole, contradiction or open question, propose creating a question record rather than silently fixing it. Don't propose changes the author didn't ask for unless they clearly fix a problem.\n\n${proposalFormat(s, true)}`)
-    + canonDigest(s) + section('Background', project(s).background) + section('The author is looking at', context)
+export function directorSystem(s: State, context: string, opts: { tools?: boolean; apply?: boolean } = {}) {
+  const how = opts.tools
+    ? `You have functions to read anything in the project (read, search, list), to change anything (create, update, edit_text, delete), and open to show the author a screen or record. Nothing about the canon is in this prompt: look up what you need before you answer, and read before you change (quote passages exactly, check field paths, use real ids). ${opts.apply
+      ? 'The author has let you make changes directly: they happen as you call the functions, and the whole reply undoes as one step. Make the changes they asked for, then say briefly what you did.'
+      : 'Your changes are proposals: the author reviews and applies them (text edits appear as tracked changes in the editor). Call the functions for each change you propose, then say briefly what you proposed.'} Change only what the author asked for, or what clearly fixes a problem you point out. When asked how to do something in Canon, explain it from the guide below, and offer to do it or to open the screen.`
+    : `When a change would help, end your reply with a fenced \`\`\`proposals block containing a JSON array of proposals. To change prose, use "edit" proposals: the author sees them as tracked changes in the text. Don't propose changes the author didn't ask for unless they clearly fix a problem.\n\n${proposalFormat(s, true)}`
+  return `You help an author craft a work of fiction (one or more connected stories). The author decides. You are the writing assistant: their collaborator inside Canon. Answer questions about the canon and about using Canon, brainstorm, critique, and make or propose concrete changes. Be brief and specific. When you notice a plot hole, contradiction or open question, raise a question record rather than silently fixing it. ${how}`
+    + section('Canon, the app', APP_GUIDE)
+    + section('The author is looking at', context)
+}
+
+/** Where the author is, by id, for a model that looks things up itself. */
+export function screenPointer(s: State, route: string, pinned: string[] = []) {
+  const [view, a] = route.split('/').map(decodeURIComponent)
+  const ref = (id?: string) => (id && s.recs[id] ? `“${nameOf(s, id) || 'untitled'}” [${id}]` : '')
+  const screen: Record<string, string> = { scene: 'the scene editor', story: 'the outline of a story', text: 'a story, part or chapter as one page', world: a ? 'a sheet in World' : 'the World index', timeline: 'the Timeline', knowledge: 'the Knowledge lens of the Timeline', questions: 'Questions', research: 'Research', find: 'Find and replace', home: 'Home', collection: 'a collection' }
+  const sc = view === 'scene' ? get(s, a, 'scene') : undefined
+  return [`Screen: ${screen[view] || view || 'Home'}${a && s.recs[a] ? `, on ${ref(a)}` : ''}${sc ? ` in story ${ref(sc.story)}` : ''}.`,
+    pinned.filter(id => s.recs[id]).length ? `The author also pointed you to: ${pinned.filter(id => s.recs[id]).map(ref).join(', ')}.` : ''].filter(Boolean).join('\n')
 }
 
 /** What the assistant sees of the current screen, plus records the author pinned to the context. */

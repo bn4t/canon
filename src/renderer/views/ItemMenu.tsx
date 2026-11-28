@@ -1,7 +1,7 @@
 // The ⋯ / right-click menu for a story, part, chapter or scene, shared by the sidebar tree and the outline.
-// Moves and deletes are one undo step each; deleting a chapter with its scenes asks first.
+// Moves and deletes are one undo step each; deleting a story, or a chapter with its scenes, asks first.
 import { useState } from 'react'
-import { getState, stories, sectionsOf, scenesIn, contentsOf, chapterOf, project, nameOf, tx, update, remove, list, uid, type State, type Scene } from '../store.ts'
+import { getState, stories, sectionsOf, scenesIn, scenesOf, contentsOf, chapterOf, project, nameOf, tx, update, remove, removeWithParts, list, uid, type State, type Scene } from '../store.ts'
 import { go, openReference, Icon } from '../ui.tsx'
 import { addScene, addSection, addSceneIn, afterSection, intoSection, moveItems, removeSection, setSectionType, deleteSection } from '../scenes.ts'
 import { exportSelection } from './Export.tsx'
@@ -21,13 +21,24 @@ export function toggleInCollection(colId: string, sceneId: string) {
     col.ids = on ? col.ids!.filter(i => i !== sceneId) : [...col.ids!, sceneId]
   }))
 }
-/** A new collection: smart (a saved filter) or hand-picked (optionally starting with some scenes). Opens it. */
+/** A new collection: smart (a saved filter) or hand-picked (optionally starting with some scenes). Opens it, its name field empty and focused. */
 export function newCollection(kind: 'smart' | 'manual', ids: string[] = []) {
   const id = uid('col')
   tx(kind === 'manual' ? 'New hand-picked collection' : 'New collection', () => update<'project'>('project', x => {
-    x.collections = [...(x.collections || []), { id, name: 'New collection', filter: {}, ...(kind === 'manual' ? { ids } : {}) }]
+    x.collections = [...(x.collections || []), { id, name: '', filter: {}, ...(kind === 'manual' ? { ids } : {}) }]
   }), false)
   go('collection/' + id)
+}
+
+/** What deleting a story takes with it, for the confirm line. */
+export const storyCount = (s: State, id: string) => { const n = scenesOf(s, id).length; return n ? ` and the ${n} scene${n === 1 ? '' : 's'} in it` : '' }
+/** Delete a story with its scenes, headings and notes in one undo step; leaves the screen if it showed any of it. */
+export function deleteStory(id: string) {
+  const s = getState(), st = s.recs[id]
+  if (st?.kind !== 'story') return
+  const [, a] = location.hash.slice(1).split('/').map(decodeURIComponent), on = a ? (s.recs[a] as { story?: string } | undefined) : undefined
+  tx(`Delete story “${st.title || 'Untitled story'}”`, () => removeWithParts(id))
+  if (a === id || on?.story === id) go('home')
 }
 
 // ---------------- the menu ----------------
@@ -49,7 +60,12 @@ export function ItemMenu({ s, id, close, onRename, onCreated }: { s: State; id: 
 
   if (r.kind === 'story') {
     const created = (x: string) => { onCreated?.(x) }
+    if (page === 'delete') return <div role="menu" className="im im-confirm">
+      <p>Delete “{r.title || 'Untitled story'}”{storyCount(s, id)}, with its chapters and notes? You can undo this.</p>
+      <div className="row" style={{ justifyContent: 'flex-end', gap: 6 }}><button className="btn sm ghost" onClick={() => setPage('main')}>Cancel</button><button className="btn sm danger" onClick={() => { deleteStory(id); close() }}>Delete</button></div>
+    </div>
     return <div role="menu" className="im">
+      {onRename && item('Rename', onRename)}
       {item('New scene', () => addScene(r))}
       {item('New chapter', () => created(addSection(r.id, 'chapter')))}
       {item('New part', () => created(addSection(r.id, 'part')))}
@@ -57,6 +73,8 @@ export function ItemMenu({ s, id, close, onRename, onCreated }: { s: State; id: 
       {item('Open the outline', () => go('story/' + r.id))}
       {item('Read as one text', () => go('text/' + r.id))}
       {sep}{pin}{exp}
+      {sep}
+      <button className="menu-item danger" role="menuitem" onClick={() => setPage('delete')}>Delete story…</button>
     </div>
   }
 

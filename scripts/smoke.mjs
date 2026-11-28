@@ -71,7 +71,9 @@ await step('typing undo is native; canon undo is one step', async () => {
 
 await step('new scene from the menu, and it persists across a restart', async () => {
   await menu('new-scene')
-  await page.waitForFunction(() => document.querySelector('.doc-title')?.value === 'New scene')
+  // A new scene has no title yet (the field shows "Untitled scene" as a placeholder) and is ready to name.
+  await page.waitForFunction(() => location.hash.startsWith('#scene/') && document.querySelector('.doc-title')?.value === '')
+  await page.keyboard.type('New scene')
   await page.locator('.prose-area').click()
   await page.keyboard.type('The water turned.')
   await app.close() // closes the window: the shell waits for the renderer to flush

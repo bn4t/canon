@@ -81,6 +81,13 @@ export function addNote(about: string[] = []) {
 const reveal = (file: string) => fetch('/api/research/reveal', { method: 'POST', body: JSON.stringify({ file }) })
 const openUrl = (url: string) => fetch('/api/open', { method: 'POST', body: JSON.stringify({ url }) })
 
+/** Uploads and page reads take a moment: count what's in flight, so the screen can say it's working. */
+function useAdding() {
+  const [n, setN] = useState(0)
+  const track = async <T,>(p: Promise<T>): Promise<T> => { setN(x => x + 1); try { return await p } finally { setN(x => x - 1) } }
+  return { busy: n > 0, track }
+}
+
 /** Drag files (or a link from a browser) onto an element to add them; `on` while something is over it. */
 function useDrop(onFiles: (fs: File[]) => void, onUrl?: (url: string) => void) {
   const [on, setOn] = useState(false)
@@ -111,7 +118,9 @@ export function ResearchView({ s, id }: { s: State; id?: string }) {
   useEffect(() => { mem.q = q; mem.filter = filter; mem.group = group; store('canon.research.group', group) }, [q, filter, group])
   const all = researchOf(s)
   const r = id ? get(s, id, 'research') : undefined
-  const add = async (p: Promise<string[] | string>) => { const ids = [await p].flat(); if (ids.length === 1 && ids[0]) go('research/' + ids[0]) }
+  const adding = useAdding()
+  /** `first`: open the first of several (chosen in the dialog); a drop of several stays on the list. */
+  const add = async (p: Promise<string[] | string>, first = false) => { const ids = [await adding.track(p)].flat(); if (ids[0] && (first || ids.length === 1)) go('research/' + ids[0]) }
   const drop = useDrop(fs => add(addFiles(fs)), url => add(addWebPage(url)))
   const onPaste = (e: React.ClipboardEvent) => {
     if ((e.target as Element).closest('input, textarea, [contenteditable]')) return
@@ -126,7 +135,8 @@ export function ResearchView({ s, id }: { s: State; id?: string }) {
     <>
       <Bar>
         <div className="crumbs grow">{r ? <><a href="#research">Research</a><Icon name="chevron" size={12} /><b className="clip">{r.title || 'Untitled'}</b></> : <b>Research</b>}</div>
-        <AddMenu onAdded={ids => ids[0] && go('research/' + ids[0])} />
+        {adding.busy && <span className="busy" role="status"><span className="spinner" />Adding to Research…</span>}
+        <AddMenu onAdd={p => add(p, true)} />
         <span className="bar-sep" />
       </Bar>
       <div className={'rs' + (drop.on ? ' dropping' : '')} {...drop.props} onPaste={onPaste} tabIndex={-1}>
@@ -178,20 +188,28 @@ export function Thumb({ r, size = 36 }: { r: Research; size?: number }) {
     : <span className={'rs-thumb ' + r.type} style={{ width: size, height: size }}><Icon name={TYPE[r.type].icon} size={Math.round(size * .45)} /></span>
 }
 
-function AddMenu({ onAdded, about = [], label = 'Add', className = 'btn sm' }: { onAdded?: (ids: string[]) => void; about?: string[]; label?: string; className?: string }) {
+/** `onAdd` gets the adding as it starts, so the view can show it working (the file dialog, then copying, can take a while). */
+function AddMenu({ onAdd, about = [], label = 'Add', className = 'btn sm' }: { onAdd: (p: Promise<string[] | string>) => void; about?: string[]; label?: string; className?: string }) {
   const [url, setUrl] = useState<string>()
   const [busy, setBusy] = useState(false)
-  const web = async (close: () => void) => { if (!url?.trim()) return; setBusy(true); const id = await addWebPage(url, about); setBusy(false); setUrl(undefined); close(); onAdded?.([id]) }
+  const web = async (close: () => void) => {
+    if (!url?.trim() || busy) return // Enter again while the page is read would add it twice
+    setBusy(true)
+    const p = addWebPage(url, about)
+    onAdd(p)
+    await p.finally(() => setBusy(false))
+    setUrl(undefined); close()
+  }
   return (
     <Popover className="right" trigger={o => <button className={className} onClick={() => { setUrl(undefined); o() }}><Icon name="plus" size={13} />{label}</button>}>{close => url === undefined ? <>
-      <button className="menu-item" onClick={async () => { close(); onAdded?.(await chooseFiles(about)) }}><Icon name="import" size={14} />Files…<span className="grow" /><span className="small faint">PDF, images, audio, video</span></button>
+      <button className="menu-item" onClick={() => { close(); onAdd(chooseFiles(about)) }}><Icon name="import" size={14} />Files…<span className="grow" /><span className="small faint">PDF, images, audio, video</span></button>
       <button className="menu-item" onClick={() => setUrl('')}><Icon name="web" size={14} />Web page…</button>
-      <button className="menu-item" onClick={() => { close(); onAdded?.([addNote(about)]) }}><Icon name="note" size={14} />Note</button>
+      <button className="menu-item" onClick={() => { close(); onAdd(Promise.resolve(addNote(about))) }}><Icon name="note" size={14} />Note</button>
       <div className="menu-sep" />
       <p className="small faint" style={{ padding: '4px 10px 6px' }}>Or drop files here, or paste an image or a link.</p>
     </> : <div className="stack" style={{ gap: 8, width: 320, padding: 6 }}>
       <b>Add a web page</b>
-      <input className="f" autoFocus value={url} placeholder="https://…" aria-label="Web address" onChange={e => setUrl(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') web(close) }} />
+      <input className="f" autoFocus value={url} placeholder="https://…" aria-label="Web address" onChange={e => setUrl(e.target.value)} readOnly={busy} onKeyDown={e => { if (e.key === 'Enter') web(close) }} />
       <p className="small muted">Canon keeps the page’s title and readable text, so you can read and search it offline.</p>
       <div className="row"><span className="grow" /><button className="btn sm ghost" onClick={() => setUrl(undefined)}>Back</button><button className="btn sm pri" disabled={!url.trim() || busy} onClick={() => web(close)}>{busy ? 'Reading the page…' : 'Add'}</button></div>
     </div>}</Popover>
@@ -336,13 +354,15 @@ export function Picture({ s, about, fallback }: { s: State; about: string; fallb
 export function ResearchCard({ s, about }: { s: State; about: string }) {
   const items = researchOf(s, about), imgs = items.filter(r => r.type === 'image' && r.file), rest = items.filter(r => !imgs.includes(r))
   const name = nameOf(s, about), first = name.split(' ')[0]
-  const drop = useDrop(fs => { addFiles(fs, [about]) }, url => { addWebPage(url, [about]) })
+  const adding = useAdding()
+  const drop = useDrop(fs => { adding.track(addFiles(fs, [about])) }, url => { adding.track(addWebPage(url, [about])) })
   const link = (id: string) => tx(`Link to ${name}`, () => update<'research'>(id, x => { x.about = [...x.about, about] }), false)
   return (
     <section className={'w-card rs-card' + (drop.on ? ' dropping' : '')} {...drop.props}>
       <div className="w-ch"><b>Research</b>{items.length > 0 && <span className="lbl">{items.length}</span>}
+        {adding.busy && <span className="busy" role="status"><span className="spinner" />Adding…</span>}
         <Popover className="right" trigger={o => <button className="btn sm ghost" onClick={o}><Icon name="plus" size={12} />Add</button>}>{close => <>
-          <button className="menu-item" onClick={() => { close(); chooseFiles([about]) }}><Icon name="import" size={14} />Files…</button>
+          <button className="menu-item" onClick={() => { close(); adding.track(chooseFiles([about])) }}><Icon name="import" size={14} />Files…</button>
           <button className="menu-item" onClick={() => { close(); go('research/' + addNote([about])) }}><Icon name="note" size={14} />A note about {first}</button>
           <LinkExisting s={s} about={about} onPick={id => { close(); link(id) }} />
         </>}</Popover>

@@ -1,21 +1,28 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import './editor.css'
 import {
-  update, create, remove, tx, get, getState, scenesOf, entities, words, showToast, project, nameOf, sessionWords, dailyGoal, newNote, typeIds, typeDef, eventCode, notesFor,
+  update, create, remove, tx, get, getState, scenesOf, pushSnapshot, entities, words, showToast, project, nameOf, sessionWords, dailyGoal, newNote, typeIds, typeDef, eventCode, notesFor,
   statusesOf, statusOf, chapterOf, partOf, LABELS, type State, type Story, type Scene, type Note, type MetaField, type StatusDef,
 } from '../store.ts'
 import { useAI, aiReady } from '../ai.ts'
 import { diffWords, diffText } from '../diff.ts'
 import { Area, Popover, useJob, JobStatus, Diff, go, Bar, Icon, MOD, AssistMenu, ConnectPrompt, Spark, askAssistant, ago, useChrome, openSettings, openReference, type AssistItem } from '../ui.tsx'
-import { ProseField, Composition, applyFormat, findAll, replaceIn, setText, useTypewriter, type Hl, type FormatCmd } from './Prose.tsx'
+import { ProseField, Composition, applyFormat, findAll, replaceIn, setText, useTypewriter, showCaret, type Hl, type FormatCmd } from './Prose.tsx'
 import { exportSelection } from './Export.tsx'
 import { RecordPicker, History, hrefOf } from './shared.tsx'
 import {
-  usePendingVer, hunksFor, accept, acceptAll, rejectAll, builtState, BUILT, useHashes, buildOne, deriveCardChanges, applyCardFill, direct, locate, critique, continuity,
+  usePendingVer, hunksFor, accept, acceptAll, reject, rejectAll, addPending, builtState, BUILT, useHashes, buildOne, deriveCardChanges, applyCardFill, direct, locate, critique, continuity,
   splitAt, mergeNext, type Hunk, type CardFill,
 } from '../scenes.ts'
 // Older imports still reach these through the editor module.
 export { addPending, builtState, BUILT, useHashes, buildOne, deriveOne, direct, locate, critique, continuity, newStory, addScene, reorder } from '../scenes.ts'
+
+// Undoing a scene's delete (toast, ⌘Z or the menu) brings you back to it; the editor had moved on to a neighbour.
+let deletedScene: string | undefined
+addEventListener('canon:undone', e => {
+  const id = deletedScene
+  if (id && (e as CustomEvent<string[]>).detail.includes(id) && getState().recs[id]) { deletedScene = undefined; go('scene/' + id) }
+})
 
 const labelColor = (l?: string) => (l ? `var(--l-${l})` : 'var(--line2)')
 const plural = (n: number, one: string, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`
@@ -59,7 +66,9 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
   const [hot, setHot] = useState<string>()
   const [flash, setFlash] = useState<[number, number]>()
   const [history, setHistory] = useState(false)
-  const [compare, setCompare] = useState<{ title: string; before: string; after: string }>()
+  const [compare, setCompare] = useState<string>() // the key of the whole-scene draft being compared
+  const [working, setWorking] = useState<[number, number]>() // the passage a rewrite or fix is working on
+  const [land, setLand] = useState<string>() // a suggestion that just arrived, to go to
   const [fill, setFill] = useState<CardFill>()
   const [width, setWidth] = useState(1200)
   const [pos, setPos] = useState<Record<string, number>>({})
@@ -79,6 +88,7 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
   const built = builtState(sc, hashes[sc.id])
   const folded = chrome.assistant || width < 1000
   const w = words(sc.prose)
+  const isWhole = (r: [number, number]) => r[0] === 0 && r[1] === sc.prose.length
 
   useEffect(() => {
     const ro = new ResizeObserver(([e]) => setWidth(e.contentRect.width))
@@ -89,7 +99,7 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
   useEffect(() => {
     const onCmd = (e: Event) => {
       const c = (e as CustomEvent<string>).detail
-      if (c === 'focus') setFocus(f => !f)
+      if (c === 'focus') toggleFocus()
       else if (c === 'find') { e.preventDefault(); const t = area.current, sel = t && t.selectionEnd > t.selectionStart && !t.value.slice(t.selectionStart, t.selectionEnd).includes('\n') ? t.value.slice(t.selectionStart, t.selectionEnd) : ''
         setFind(f => ({ q: sel || f?.q || '', rep: f?.rep || '', cs: !!f?.cs, i: 0 })); setFindAsk(k => k + 1) }
       else if (c === 'scene:prev' && i > 0) go('scene/' + scs[i - 1].id)
@@ -117,6 +127,27 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
     if (b - a > 1 && t.value.slice(a, b).trim()) setTool(x => (x && x.range[0] === a && x.range[1] === b ? x : { range: [a, b], mode: 'menu' }))
     else setTool(undefined)
   }
+  /** Close the selection toolbar and put the caret back in the text, after the passage it worked on. */
+  const closeTool = () => {
+    const t = area.current, at = tool ? Math.min(tool.range[1], t?.value.length ?? 0) : undefined
+    setTool(undefined)
+    if (t && at !== undefined) { t.focus({ preventScroll: true }); t.setSelectionRange(at, at); caret.current = at }
+  }
+  // A click anywhere but the toolbar or the text closes it (the bar too keeps it: Assist › Rewrite the selection works on it).
+  useEffect(() => {
+    if (!tool) return
+    const on = (e: MouseEvent) => { const el = e.target as Element; if (!el.closest?.('.ed-tb, .pagehead') && el !== area.current) setTool(undefined) }
+    addEventListener('mousedown', on)
+    return () => removeEventListener('mousedown', on)
+  }, [!!tool]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Focus mode swaps the field: the caret goes along, and stays in view.
+  const toggleFocus = () => { if (area.current && document.activeElement === area.current) caret.current = area.current.selectionStart; setFocus(f => !f) }
+  const wasFocus = useRef(focus)
+  useEffect(() => {
+    if (wasFocus.current === focus) return
+    wasFocus.current = focus
+    if (area.current) showCaret(area.current, caret.current)
+  }, [focus])
 
   // Highlights drawn behind the text: notes, suggestions, find matches, the selection the toolbar works on.
   const ranges: Range[] = []
@@ -125,8 +156,9 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
   if (!live) {
     matches.forEach(([a, b], j) => ranges.push({ k: 'f:' + j, a, b, cls: 'bk-find' + (j === fi ? ' hot' : '') }))
     for (const n of open) { const r = n.quote ? locate(sc.prose, n.quote) : undefined; if (r) ranges.push({ k: 'n:' + n.id, a: r[0], b: r[1], cls: 'bk-note ' + n.by + (hot === 'n:' + n.id ? ' hot' : '') }) }
-    hunks.forEach((h, j) => { if (!h.whole) ranges.push({ k: 'h:' + j, a: h.at, b: h.at + h.p.find!.length, cls: 'bk-sugg' + (j === k ? ' hot' : '') }) })
+    hunks.forEach((h, j) => { if (!h.whole) ranges.push({ k: 'h:' + h.key, a: h.at, b: h.at + h.p.find!.length, cls: 'bk-sugg' + (j === k ? ' hot' : '') }) })
     if (tool) ranges.push({ k: 'sel', a: tool.range[0], b: tool.range[1], cls: 'bk-sel' })
+    if (working && job.busy && !isWhole(working)) ranges.push({ k: 'work', a: working[0], b: Math.min(working[1], sc.prose.length), cls: 'bk-sel bk-work' })
     if (flash) ranges.push({ k: 'flash', a: flash[0], b: flash[1], cls: 'bk-flash' })
   }
 
@@ -142,6 +174,8 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
   })
 
   const goTo = (j: number) => { const h = hunks[j]; if (!h) return; setCur(j); if (!h.whole) setFlash([h.at, h.at + h.p.find!.length]) }
+  // A rewrite or fix that just came back: show it.
+  useEffect(() => { if (!land) return; const j = hunks.findIndex(h => h.key === land); if (j >= 0) goTo(j); setLand(undefined) }, [land]) // eslint-disable-line react-hooks/exhaustive-deps
   // Find: step through matches, keeping the current one in view; replace through the field so ⌘Z in the text undoes it.
   const showMatch = (j: number) => requestAnimationFrame(() => back.current?.querySelector(`[data-a="f:${j}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' }))
   const step = (d: number) => { if (!find || !matches.length) return; const j = (fi + d + matches.length) % matches.length; setFind({ ...find, i: j }); showMatch(j) }
@@ -151,7 +185,13 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
     let out = '', at = 0
     for (const [a, b] of matches) { out += sc.prose.slice(at, a) + find.rep; at = b }
     setText(t, out + sc.prose.slice(at)); findIn.current?.focus()
-    showToast(`Replaced ${plural(matches.length, 'match', 'matches')} in this scene · ${MOD}Z in the text undoes it`)
+    // The replacement is in the text field's own undo, so Undo goes through the field.
+    showToast(`Replaced ${plural(matches.length, 'match', 'matches')} in this scene`, false, { label: 'Undo', run: () => { area.current?.focus(); document.execCommand('undo') } })
+  }
+  const closeFind = () => {
+    const m = matches[fi], t = area.current
+    setFind(undefined)
+    if (t) { t.focus({ preventScroll: true }); if (m) { t.setSelectionRange(m[0], m[0]); caret.current = m[0] } }
   }
   const format = (cmd: FormatCmd) => { if (area.current && !live) applyFormat(area.current, cmd) }
   const prev = i > 0 ? scs[i - 1] : undefined, next = i < scs.length - 1 ? scs[i + 1] : undefined
@@ -159,22 +199,42 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
 
   const draft = () => job.run(sc.prose.trim() ? 'Drafting a new version from the card…' : 'Drafting from the card…', async (sig, progress) => {
     const empty = !sc.prose.trim()
-    const r = await buildOne(sc.id, sig, t => { if (empty) setLive(t); else progress(`Drafting a new version from the card… ${plural(words(t), 'word')}`) })
-    if (r === 'suggested') { setCur(0); showToast('The new draft is a suggestion over your text: compare, then accept or reject it.') }
+    let got = ''
+    try {
+      const r = await buildOne(sc.id, sig, t => { got = t; if (empty) setLive(t); else progress(`Drafting a new version from the card… ${plural(words(t), 'word')}`) })
+      if (r === 'suggested') { setCur(0); showToast('The new draft is a suggestion over your text: compare, then accept or reject it.') }
+    } catch (e) {
+      // Stopped part-way: what arrived is kept as a suggestion rather than thrown away.
+      if (sig.aborted && got.trim()) {
+        addPending({ op: 'edit', id: sc.id, find: get(getState(), sc.id, 'scene')?.prose ?? '', replace: got.trim(), why: 'The draft as far as it got before you stopped it.' }, { whole: true, who: 'Draft from card' })
+        setCur(0); showToast('Stopped. The draft so far is a suggestion: accept or reject it.')
+      }
+      throw e
+    }
   }).finally(() => setLive(''))
   const fillCard = () => job.run('Reading the text to fill the card…', async sig => {
     const d = await deriveCardChanges(sc.id, sig)
     if (!Object.keys(d).length) showToast('The card already says what the text does.'); else setFill(d)
   })
-  const feedback = () => job.run('Reading the scene as an editor…', async sig => { const n = await critique(sc.id, sig); showToast(n ? `${plural(n, 'note')} in the margin` : 'No notes: the scene holds up.') })
-  const check = () => job.run(`Reading all of “${st.title}” for continuity…`, sig => continuity(st.id, sig))
-  const rewrite = (range: [number, number], dir: string) => { setTool(undefined); job.run('Rewriting the passage…', sig => direct(sc.id, range[0], range[1], dir, sig)) }
+  const feedback = () => job.run('Reading the scene as an editor…', async (sig, progress) => {
+    const { added, replaced } = await critique(sc.id, sig, progress)
+    const was = replaced ? ` (replacing ${plural(replaced, 'earlier note')})` : ''
+    showToast(added ? `${plural(added, 'note')} in the margin${was}` : `No notes: the scene holds up.${replaced ? ` ${plural(replaced, 'earlier note')} cleared.` : ''}`, true)
+  })
+  const check = () => job.run(`Reading all of “${st.title}” for continuity…`, (sig, progress) => continuity(st.id, sig, progress))
+  /** Rewrite a passage; it stays marked, with its progress beside it, until the suggestion lands (and is shown). */
+  const runDirect = (label: string, range: [number, number], dir: string) => {
+    if (job.busy) return
+    setWorking(range)
+    void job.run(label, async sig => setLand(await direct(sc.id, range[0], range[1], dir, sig))).finally(() => setWorking(undefined))
+  }
+  const rewrite = (range: [number, number], dir: string) => { closeTool(); runDirect('Rewriting…', range, dir) }
   const fixNote = (n: Note) => {
     const at = locate(sc.prose, n.quote)
     if (!at) return job.setErr('That passage is no longer in the text. Select it and use Rewrite.')
-    job.run('Suggesting a fix…', sig => direct(sc.id, at[0], at[1], `Fix this: ${n.text}${n.fix ? `\nSuggested fix: ${n.fix}` : ''}`, sig))
+    runDirect('Suggesting a fix…', at, `Fix this: ${n.text}${n.fix ? `\nSuggested fix: ${n.fix}` : ''}`)
   }
-  const delScene = () => { tx(`Delete scene “${sc.title || 'Untitled scene'}”`, () => remove(sc.id)); go(next ? 'scene/' + next.id : prev ? 'scene/' + prev.id : 'story/' + st.id) }
+  const delScene = () => { deletedScene = sc.id; tx(`Delete scene “${sc.title || 'Untitled scene'}”`, () => remove(sc.id)); go(next ? 'scene/' + next.id : prev ? 'scene/' + prev.id : 'story/' + st.id) }
 
   const noCard = !sc.card.trim()
   const assist: (AssistItem | 'sep')[] = [
@@ -190,7 +250,7 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
 
   const placeholder = noCard ? 'Write here. Or write the scene card above and use ✦ Assist › Draft from card.' : 'Write here, or use ✦ Assist › Draft from card.'
   if (focus) return (
-    <Composition s={s} title={sc.title} words={w} target={sc.target} onExit={() => setFocus(false)}>
+    <Composition s={s} title={sc.title} words={w} target={sc.target} onExit={toggleFocus}>
       <ProseField value={live || sc.prose} readOnly={!!live} ariaLabel="Scene text" autoFocus areaRef={area} placeholder={placeholder} typewriter={tw}
         onChange={v => edit(x => { x.prose = v })} />
     </Composition>
@@ -199,8 +259,11 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
   const author = (p.author || 'You').trim()[0]?.toUpperCase() || 'Y'
   const noteCard = (n: Note) => <NoteCard key={n.id} n={n} author={author} busy={!!job.busy} ready={ready} onHot={on => setHot(on ? 'n:' + n.id : undefined)}
     onShow={() => { const at = locate(sc.prose, n.quote); if (at) setFlash(at); else showToast('That passage is no longer in the text.') }} onFix={() => fixNote(n)} />
-  const suggCard = (h: Hunk, j: number) => <SuggestionCard key={'h' + j} h={h} n={j + 1} of={hunks.length} active={j === k} prose={sc.prose} onFocus={() => goTo(j)}
-    onCompare={() => setCompare({ title: 'The new draft from the card', before: sc.prose, after: h.p.replace || '' })} />
+  const suggCard = (h: Hunk, j: number) => <SuggestionCard key={h.key} h={h} n={j + 1} of={hunks.length} active={j === k} prose={sc.prose} onFocus={() => goTo(j)}
+    onCompare={() => setCompare(h.key)} />
+  const comparing = compare ? hunks.find(h => h.key === compare) : undefined
+  /** Where a floating thing under a highlight goes, inside the text's box. */
+  const under = (key: string, r: [number, number]) => ({ top: isWhole(r) ? 0 : (pos['z:' + key] ?? 0) - (pos.__wrap ?? 0) + 8, left: Math.max(0, Math.min((pos['x:' + key] ?? 0) - 24, (pos.__w ?? 600) - 520)) })
   const y = (key: string) => (key in pos ? pos[key] - (pos.__float || 0) : 0)
 
   return (
@@ -212,16 +275,15 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
           <span className="scene-of">Scene {i + 1} of {scs.length}</span></div>
         <button className="icon-btn" disabled={!prev} title={prev ? `Previous scene: ${prev.title}` : 'This is the first scene'} aria-label="Previous scene" onClick={() => prev && go('scene/' + prev.id)}><Icon name="left" /></button>
         <button className="icon-btn" disabled={!next} title={next ? `Next scene: ${next.title}` : 'This is the last scene'} aria-label="Next scene" onClick={() => next && go('scene/' + next.id)}><Icon name="right" /></button>
-        <button className="icon-btn" title={`Focus mode (${MOD}⇧↵)`} aria-label="Focus mode" onClick={() => setFocus(true)}><Icon name="focus" /></button>
+        <button className="icon-btn" title={`Focus mode (${MOD}⇧↵)`} aria-label="Focus mode" onClick={toggleFocus}><Icon name="focus" /></button>
         <span className="bar-sep" />
         <AssistMenu items={assist} busy={job.busy ? 'busy' : undefined} />
         <MoreMenu sc={sc} next={next} caret={caret} onHistory={() => setHistory(true)} onDelete={delScene} onFind={() => dispatchEvent(new CustomEvent('canon:command', { detail: 'find', cancelable: true }))} />
         <span className="bar-sep" />
       </Bar>
       {find && <FindBar find={find} n={matches.length} i={fi} inputRef={findIn} onChange={f => setFind({ ...f, i: f.q !== find.q || f.cs !== find.cs ? 0 : f.i })} onStep={step}
-        onReplace={replaceOne} onReplaceAll={replaceAll} onClose={() => { setFind(undefined); area.current?.focus() }} />}
-      {hunks.length > 0 && <SuggestionBar hunks={hunks} k={k} folded={folded} prose={sc.prose} onGo={goTo}
-        onCompare={h => setCompare({ title: 'The new draft from the card', before: sc.prose, after: h.p.replace || '' })} />}
+        onReplace={replaceOne} onReplaceAll={replaceAll} onClose={closeFind} />}
+      {hunks.length > 0 && <SuggestionBar hunks={hunks} k={k} folded={folded} prose={sc.prose} onGo={goTo} onCompare={h => setCompare(h.key)} />}
       <div className={'ed-body' + (folded ? ' folded' : '') + (tw ? ' tw' : '')} ref={body}>
         {folded && <div className="ed-gut" aria-label="Notes, folded while the assistant is open">
           {open.filter(n => ('n:' + n.id) in pos).map(n => (
@@ -237,19 +299,21 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
           <div className="ed-doc">
             <SceneCard s={s} st={st} sc={sc} built={built} compact={folded} busy={!!job.busy} ready={ready} onFill={fillCard} />
             {fill && <CardChanges s={s} sc={sc} fill={fill} onDone={() => setFill(undefined)} />}
-            <input className="doc-title" value={sc.title} placeholder="Untitled scene" aria-label="Scene title" onChange={e => edit(x => { x.title = e.target.value })} />
-            <JobStatus job={job} />
+            <input className="doc-title" value={sc.title} placeholder="Untitled scene" aria-label="Scene title" autoFocus={!sc.title && !sc.prose.trim() && !sc.card.trim()}
+              onChange={e => edit(x => { x.title = e.target.value })} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); area.current?.focus() } }} />
+            {!working && <JobStatus job={job} />}
             <ProseField className="ed-prose" value={live || sc.prose} readOnly={!!live} ariaLabel="Scene text" placeholder={placeholder} ranges={ranges} typewriter={tw}
               areaRef={area} backRef={back} wrapRef={wrap} onChange={v => edit(x => { x.prose = v })}
               onSelect={readSelection} onMouseDown={() => { down.current = true }}
-              onKeyDown={e => { if (e.key === 'Escape' && tool) { e.preventDefault(); setTool(undefined) } else if (e.key === 'Escape' && find) { e.preventDefault(); setFind(undefined) } }}>
-              {tool && <SelectionTool key={tool.range.join(':') + tool.mode} tool={tool} setTool={setTool} text={sel} whole={tool.range[0] === 0 && tool.range[1] === sc.prose.length}
-                pov={st.pov ? firstName(nameOf(s, st.pov)) : ''} ready={ready} busy={!!job.busy}
-                top={tool.range[0] === 0 && tool.range[1] === sc.prose.length ? 0 : (pos['z:sel'] ?? 0) - (pos.__wrap ?? 0) + 8} left={Math.max(0, Math.min((pos['x:sel'] ?? 0) - 24, (pos.__w ?? 600) - 520))}
+              onKeyDown={e => { if (e.key === 'Escape' && tool) { e.preventDefault(); closeTool() } else if (e.key === 'Escape' && find) { e.preventDefault(); closeFind() } }}>
+              {tool && <SelectionTool key={tool.range.join(':')} tool={tool} setTool={setTool} onClose={closeTool} text={sel} whole={isWhole(tool.range)}
+                pov={st.pov ? firstName(nameOf(s, st.pov)) : ''} ready={ready} busy={!!job.busy} {...under('sel', tool.range)}
                 onRewrite={dir => rewrite(tool.range, dir)}
-                onComment={text => { tx('Add comment', () => { create('note', newNote(sc.id, { quote: sel, text })) }, false); setTool(undefined) }}
-                onAsk={q => { askAssistant(`About this passage in “${sc.title}”:\n\n“${sel}”${q ? `\n\n${q}` : ''}`); setTool(undefined) }}
+                onComment={text => { tx('Add comment', () => { create('note', newNote(sc.id, { quote: sel, text })) }, false); closeTool() }}
+                onAsk={q => { askAssistant(`About this passage in “${sc.title}”:\n\n“${sel}”${q ? `\n\n${q}` : ''}`); closeTool() }}
                 onFormat={format} />}
+              {working && job.busy && <div className="ed-work" role="status" style={under('work', working)}>
+                <span className="spinner" />{job.busy}<button className="btn sm ghost" onClick={job.stop}>Stop</button></div>}
             </ProseField>
           </div>
         </div>
@@ -257,7 +321,7 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
           <MarginHead sc={sc} open={open.length} busy={!!job.busy} ready={ready} onFeedback={feedback} />
           <div className="ed-float-wrap" ref={floatRef}>
             <Floating items={[
-              ...hunks.map((h, j) => ({ k: 'h:' + j, y: h.whole ? 0 : y('h:' + j), node: suggCard(h, j) })),
+              ...hunks.map((h, j) => ({ k: 'h:' + h.key, y: h.whole ? 0 : y('h:' + h.key), node: suggCard(h, j) })),
               ...open.map(n => ({ k: 'n:' + n.id, y: n.quote && ('n:' + n.id) in pos ? y('n:' + n.id) : 0, node: noteCard(n) })),
             ]} />
           </div>
@@ -274,7 +338,7 @@ function Editor({ s, st, sc }: { s: State; st: Story; sc: Scene }) {
         <button className="btn sm ghost" onClick={() => setHistory(true)}><Icon name="history" size={14} />History{sc.snapshots.length ? ` · ${sc.snapshots.length}` : ''}</button>
       </footer>
       {history && <HistoryDialog sc={sc} onClose={() => setHistory(false)} />}
-      {compare && <CompareDialog {...compare} onClose={() => setCompare(undefined)} />}
+      {comparing && <CompareDialog h={comparing} before={sc.prose} onClose={() => setCompare(undefined)} />}
     </div>
   )
 }
@@ -301,8 +365,8 @@ function Floating({ items }: { items: { k: string; y: number; node: ReactNode }[
 
 const QUICK = ['Tighter', 'Colder', 'More subtext', 'Cut the metaphor']
 
-function SelectionTool({ tool, setTool, text, whole, pov, ready, busy, top, left, onRewrite, onComment, onAsk, onFormat }: {
-  tool: Tool; setTool: (t: Tool | undefined) => void; text: string; whole: boolean; pov: string; ready: boolean; busy: boolean; top: number; left: number
+function SelectionTool({ tool, setTool, onClose, text, whole, pov, ready, busy, top, left, onRewrite, onComment, onAsk, onFormat }: {
+  tool: Tool; setTool: (t: Tool | undefined) => void; onClose: () => void; text: string; whole: boolean; pov: string; ready: boolean; busy: boolean; top: number; left: number
   onRewrite: (dir: string) => void; onComment: (text: string) => void; onAsk: (q: string) => void; onFormat: (cmd: FormatCmd) => void
 }) {
   const [v, setV] = useState('')
@@ -312,7 +376,7 @@ function SelectionTool({ tool, setTool, text, whole, pov, ready, busy, top, left
   const quick = [...QUICK, ...(pov ? [`In ${pov}’s voice`] : [])]
   return (
     <div className="ed-tb" role="dialog" aria-label={whole ? 'Rewrite the whole scene' : 'Selection actions'} style={{ top, left }} onMouseDown={e => e.stopPropagation()}
-      onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); setTool(undefined) } }}>
+      onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); onClose() } }}>
       <div className="ed-tb-top">
         <button className={mode === 'rewrite' ? 'on' : ''} onClick={() => set('rewrite')}><Spark size={13} />Rewrite</button>
         {!whole && <button className={mode === 'comment' ? 'on' : ''} onClick={() => set('comment')}><Icon name="comment" size={14} />Comment</button>}
@@ -325,7 +389,7 @@ function SelectionTool({ tool, setTool, text, whole, pov, ready, busy, top, left
         </span>}
         <span className="grow" />
         <span className="ed-tb-n">{whole ? 'Whole scene · ' : ''}{plural(words(text), 'word')}</span>
-        <button className="x" aria-label="Close" onClick={() => setTool(undefined)}>×</button>
+        <button className="x" aria-label="Close" onClick={onClose}>×</button>
       </div>
       {mode !== 'menu' && <div className="ed-tb-in">
         {mode !== 'comment' && !ready ? <ConnectPrompt compact what={mode === 'rewrite' ? 'rewrite passages' : 'ask about the text'} /> : <>
@@ -361,7 +425,7 @@ function SuggestionBar({ hunks, k, folded, prose, onGo, onCompare }: { hunks: Hu
         <button className="btn sm" onClick={() => rejectAll(hunks)}>Reject all</button>
         <button className="btn sm ins" onClick={() => acceptAll(hunks)}>Accept all</button>
       </div>
-      {folded && h && <div className="ed-sbar-detail"><SuggestionCard key={k} h={h} n={k + 1} of={hunks.length} active prose={prose} flat onFocus={() => onGo(k)} onCompare={() => onCompare(h)} /></div>}
+      {folded && h && <div className="ed-sbar-detail"><SuggestionCard key={h.key} h={h} n={k + 1} of={hunks.length} active prose={prose} flat onFocus={() => onGo(k)} onCompare={() => onCompare(h)} /></div>}
     </div>
   )
 }
@@ -384,7 +448,7 @@ function SuggestionCard({ h, n, of, active, prose, flat, onFocus, onCompare }: {
           // A local suggestion was edited in place; a chat's is copied with the new text.
           accept(!editing || h.p.replace === v ? h : { ...h, p: { ...h.p, replace: v } })
         }}>Accept</button>
-        <button className="btn sm" onClick={h.reject}>Reject</button>
+        <button className="btn sm" onClick={() => reject(h)}>Reject</button>
         <span className="grow" />
         {h.edit && !h.whole && <button className="btn sm ghost" onClick={() => (editing ? save() : setEditing(true))}>{editing ? 'Done editing' : 'Edit before accepting'}</button>}
       </div>
@@ -442,7 +506,7 @@ function NoteCard({ n, author, busy, ready, onHot, onShow, onFix }: { n: Note; a
         {n.done ? <button className="btn sm ghost" onClick={() => update<'note'>(n.id, x => { x.done = false })}>Reopen</button> : <>
           {n.by !== 'you' && n.quote && <button className="btn sm soft" disabled={busy} title="A rewrite of the passage that addresses the note, as a suggestion" onClick={() => (ready ? onFix() : setConnect(c => !c))}>Suggest a fix</button>}
           {reply === undefined ? <button className="btn sm ghost" onClick={() => setReply('')}>Reply</button> : <button className="btn sm" onClick={send}>Send reply</button>}
-          <button className="btn sm ghost" onClick={() => update<'note'>(n.id, x => { x.done = true })}>Resolve</button>
+          <button className="btn sm ghost" onClick={() => tx('Resolve note', () => update<'note'>(n.id, x => { x.done = true }))}>Resolve</button>
         </>}
       </div>
     </div>
@@ -476,7 +540,6 @@ function SceneCard({ s, st, sc, built, compact, busy, ready, onFill }: { s: Stat
   const [expanded, setExpanded] = useState(false)
   const status = statusOf(s, sc.status)
   const docs = st.form === 'documents'
-  const landed = new Set((sc.meta?.landed || '').split('\n').filter(Boolean))
   const must = sc.mustLand.filter(m => m.trim())
   const flag = (built === 'built' || built === 'stale') && <span className={'chip ' + BUILT[built].cls} title={BUILT[built].hint}>{BUILT[built].label}</span>
   if (compact && !expanded && !editing) return (
@@ -500,11 +563,8 @@ function SceneCard({ s, st, sc, built, compact, busy, ready, onFill }: { s: Stat
             : <button className="btn sm" onClick={() => setEditing(true)}>Write the card</button>}</div>
           : <p className="ed-what">{sc.card}</p>}
         {sc.wants.trim() && <p className="ed-wants"><span className="lbl">Wants</span>{sc.wants}</p>}
-        {must.length > 0 && <div className="ed-must">{must.map((m, j) => (
-          <label key={j} className={'ed-must-i' + (landed.has(m) ? ' on' : '')} title={landed.has(m) ? 'Landed' : 'Tick it once the text delivers it'}>
-            <span className="lbl ed-must-l">{j === 0 ? 'Must land' : ''}</span>
-            <input type="checkbox" checked={landed.has(m)} onChange={() => edit(x => { const l = new Set((x.meta?.landed || '').split('\n').filter(Boolean)); if (l.has(m)) l.delete(m); else l.add(m); x.meta = { ...x.meta, landed: [...l].join('\n') } })} />
-            <span>{m}</span></label>))}</div>}
+        {must.length > 0 && <div className="ed-wants ed-must" title="What drafts must deliver; Get feedback says which the text doesn't yet"><span className="lbl">Must land</span>
+          <ul>{must.map((m, j) => <li key={j}>{m}</li>)}</ul></div>}
       </>}
       <Props s={s} st={st} sc={sc} />
     </section>
@@ -681,7 +741,8 @@ function HistoryDialog({ sc, onClose }: { sc: Scene; onClose: () => void }) {
   const parts = useMemo(() => (cmp === undefined ? [] : diffText(sc.snapshots[cmp]?.text || '', sc.prose)), [cmp, sc])
   useEffect(() => { const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }; addEventListener('keydown', esc); return () => removeEventListener('keydown', esc) }, [onClose])
   const save = () => { tx('Save a version', () => update<'scene'>(sc.id, x => { x.snapshots = [{ text: x.prose, at: new Date().toISOString(), name: name.trim() || `Version ${x.snapshots.filter(t => t.name).length + 1}` }, ...x.snapshots] })); setName('') }
-  const restore = (j: number) => { const t = sc.snapshots[j]; tx('Restore a version', () => update<'scene'>(sc.id, x => { const cur = x.prose; x.prose = t.text; x.snapshots[j] = { text: cur, at: new Date().toISOString(), name: 'Before restore' } })); setCmp(undefined) }
+  // The restored version stays in the list; the text it replaced joins it at the top.
+  const restore = (j: number) => { const t = sc.snapshots[j]; tx('Restore a version', () => update<'scene'>(sc.id, x => { pushSnapshot(x, 'Before restore'); x.prose = t.text })); setCmp(undefined) }
   return (
     <div className="overlay" onMouseDown={onClose}>
       <div className="palette ed-hist" onMouseDown={e => e.stopPropagation()} role="dialog" aria-label="History">
@@ -691,7 +752,7 @@ function HistoryDialog({ sc, onClose }: { sc: Scene; onClose: () => void }) {
         <div className="ed-hist-b">
           {tab === 'all' ? <History id={sc.id} render={prev => typeof prev.prose === 'string' && prev.prose !== sc.prose ? <div className="review ed-hist-diff"><Diff parts={diffText(prev.prose, sc.prose)} /></div>
             : <p className="small muted">The text was the same as now; the card or the properties changed.</p>} /> : <>
-            <div className="row nowrap"><input className="f" value={name} placeholder="Name this version (optional): before the cut" onChange={e => setName(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') save() }} />
+            <div className="row nowrap"><input className="f" value={name} placeholder="Name this version (optional): before the cut" onChange={e => setName(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && sc.prose.trim()) save() }} />
               <button className="btn" disabled={!sc.prose.trim()} onClick={save}>Save this version</button></div>
             <p className="small muted">Drafts, rewrites, splits, merges and accepted suggestions keep the text they replaced here automatically.</p>
             {!sc.snapshots.length && <p className="small muted">No earlier versions yet.</p>}
@@ -710,7 +771,8 @@ function HistoryDialog({ sc, onClose }: { sc: Scene; onClose: () => void }) {
   )
 }
 
-function CompareDialog({ title, before, after, onClose }: { title: string; before: string; after: string; onClose: () => void }) {
+function CompareDialog({ h, before, onClose }: { h: Hunk; before: string; onClose: () => void }) {
+  const after = h.p.replace || '', title = 'The new draft from the card'
   const parts = useMemo(() => diffText(before, after), [before, after])
   useEffect(() => { const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }; addEventListener('keydown', esc); return () => removeEventListener('keydown', esc) }, [onClose])
   return (
@@ -718,6 +780,12 @@ function CompareDialog({ title, before, after, onClose }: { title: string; befor
       <div className="palette ed-hist" onMouseDown={e => e.stopPropagation()} role="dialog" aria-label={title}>
         <div className="ed-hist-h"><b className="grow">{title}</b><span className="small"><del>your text</del> · <ins>the new draft</ins></span><button className="x" aria-label="Close" onClick={onClose}>×</button></div>
         <div className="ed-hist-b"><div className="review ed-hist-diff" style={{ maxHeight: 'none' }}><Diff parts={parts} /></div></div>
+        <div className="ed-hist-f">
+          <span className="small muted grow">If you accept, your text is kept in History.</span>
+          <button className="btn sm ghost" onClick={onClose}>Close</button>
+          <button className="btn sm" onClick={() => { reject(h); onClose() }}>Reject</button>
+          <button className="btn sm ins" onClick={() => { accept(h); onClose() }}>Accept the new draft</button>
+        </div>
       </div>
     </div>
   )

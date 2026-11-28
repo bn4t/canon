@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
 import './assistant.css'
 import { create, remove, tx, list, get, getState, update, nameOf, entities, eventCode, stories, scenesOf, type State, type Chat, type Proposal } from '../store.ts'
-import { directorSystem, screenContext, interviewSystem, discoveries, normalizeProposal } from '../prompts.ts'
+import { directorSystem, screenContext, screenPointer, canonDigest, interviewSystem, discoveries, normalizeProposal } from '../prompts.ts'
 import { useAI, aiReady, modelFor, providerName, completeJSON } from '../ai.ts'
-import { Popover, Icon, MOD, ConnectPrompt, ProposedChanges, Spark, useJob, JobStatus, openSettings, ago } from '../ui.tsx'
-import { RecordPicker, hrefOf } from './shared.tsx'
+import { Popover, Icon, MOD, ConnectPrompt, ProposedChanges, Spark, useJob, JobStatus, openSettings, ago, stored, store } from '../ui.tsx'
+import { RecordPicker, hrefOf, Av } from './shared.tsx'
 import { ChatPane } from './Chat.tsx'
+import { withCanon } from '../tools.ts'
 
 // An ask or an interview can arrive while the panel is closed (it opens on the same event); keep it for the panel to pick up.
 let pendingAsk: string | undefined, pendingInterview: string | undefined
@@ -14,6 +15,8 @@ addEventListener('canon:interview', e => { pendingInterview = (e as CustomEvent<
 
 const byRecent = (a: Chat, b: Chat) => b.at.localeCompare(a.at)
 const first = (name: string) => name.split(' ')[0]
+// A conversation is only made once something is said in it, so New, Delete and Undo never leave empty ones behind
+// (nor undo steps that only make another). Until then the panel shows a fresh one that isn't a record yet (cid undefined).
 const newChat = () => {
   let id = ''
   tx('New conversation', () => { id = create('chat', { mode: 'assistant', title: 'New conversation', messages: [], at: new Date().toISOString() }) }, false)
@@ -30,6 +33,8 @@ function interviewWith(s: State, entityId: string, fresh = false): string | unde
   return id
 }
 const latestAssistant = (s: State) => list(s, 'chat').filter(c => c.mode === 'assistant').sort(byRecent)[0]?.id
+/** "New conversation": an empty one left from before, or a fresh one (undefined). */
+const emptyChat = (s: State) => list(s, 'chat').find(c => c.mode === 'assistant' && !c.messages.length)?.id
 
 /** Records the current screen is about: they ride along with every message. */
 function routeContext(s: State, route: string): string[] {
@@ -52,16 +57,25 @@ export function Director({ s, route, onClose }: { s: State; route: string; onClo
   })
   const [queued, setQueued] = useState<string | undefined>(() => { const q = pendingAsk; pendingAsk = undefined; return q })
   const [pinned, setPinned] = useState<string[]>([])
+  // Whether the assistant's changes happen at once (one undo step per reply) or come back as proposals to review.
+  const [direct, setDirect] = useState(() => stored('canon.assistant.direct', '') === '1')
   const cidRef = useRef(cid)
   cidRef.current = cid
   const chat = get(s, cid, 'chat')
   const ctx = routeContext(s, route)
-  useEffect(() => { if (!cid || !s.recs[cid]) setCid(latestAssistant(getState()) || newChat()) }, [cid, s.recs])
+  const [typed, setTyped] = useState(false)
+  useEffect(() => {
+    if (cid && s.recs[cid]) return
+    if (cid) setCid(latestAssistant(getState())) // deleted, or undone
+    else if (queued) setCid(newChat()) // the first message of a fresh conversation
+  }, [cid, s.recs, queued])
+  // Sent from the fresh conversation's box: keep typing in the real one.
+  useEffect(() => { if (typed && chat) { setTyped(false); document.querySelector<HTMLTextAreaElement>('.director .as-box textarea')?.focus() } }, [typed, chat])
   useEffect(() => {
     const ask = (e: Event) => {
       pendingAsk = undefined
       const cur = get(getState(), cidRef.current, 'chat')
-      if (!cur || cur.mode !== 'assistant') setCid(latestAssistant(getState()) || newChat())
+      if (!cur || cur.mode !== 'assistant') setCid(latestAssistant(getState()))
       setQueued((e as CustomEvent<string>).detail)
     }
     const interview = (e: Event) => { pendingInterview = undefined; const id = interviewWith(getState(), (e as CustomEvent<string>).detail); if (id) setCid(id) }
@@ -75,47 +89,78 @@ export function Director({ s, route, onClose }: { s: State; route: string; onClo
   const isInterview = chat?.mode === 'interview'
   const ent = isInterview ? get(s, chat.entity, 'entity') : undefined
   const sceneRoute = route.split('/')[0] === 'scene'
-  const suggest = characters(s).find(e => ctx.includes(e.id)) || characters(s)[0]
+  // The character on screen first: interviewing whoever you're looking at is the likeliest wish.
+  const cast = [...characters(s)].sort((a, b) => Number(ctx.includes(b.id)) - Number(ctx.includes(a.id)))
+  const tools = <>
+    <label className="as-direct" title={direct ? 'Changes happen as the assistant makes them; each reply undoes as one step' : 'Changes come back as suggestions and a list to apply'}>
+      <input type="checkbox" checked={direct} onChange={e => { setDirect(e.target.checked); store('canon.assistant.direct', e.target.checked ? '1' : '') }} />Make changes directly
+    </label></>
+  const empty = <div className="as-empty">
+    <p>The assistant knows your canon and how Canon works, sees the screen you’re on, and can read anything in the project: every sheet, scene, note and research item. Ask it anything, ask how to do something, or tell it what to change.</p>
+    <p>{direct ? 'With “Make changes directly” on, it changes things as it goes; each reply is one step you can undo.' : 'Edits to the text come back as suggestions in the editor, other changes as a list you can apply. Nothing changes until you accept it.'}</p>
+    <p>When it spots a plot hole or a contradiction, it raises a question instead of quietly fixing it.</p>
+  </div>
+  const placeholder = direct ? 'Ask about your canon, or say what to change…' : 'Ask about your canon, or say what to change (you review it first)…'
+  const starters = sceneRoute ? ['What is this scene missing?', 'Tighten the ending', 'Does anyone know something they shouldn’t here?'] : ['What are the weakest points in the story so far?', 'Which questions block the next scene?', 'Who knows what by the end?']
 
   return (
     <aside className="director as" aria-label="Assistant">
       <div className="director-h as-h">
         <div className="row nowrap">
+          {isInterview && <button className="icon-btn" title="Back to the assistant" aria-label="Back to the assistant" onClick={() => setCid(latestAssistant(getState()))}><Icon name="left" /></button>}
           <Popover className="grow as-convo-anchor" trigger={o => (
             <button className="as-convo" onClick={o} aria-haspopup="menu" title="Conversations and interviews">
               {isInterview && <Icon name="person" size={14} />}<span className="clip grow">{chat?.title || 'New conversation'}</span><Icon name="down" size={12} />
             </button>
-          )}>{close => <ConvoMenu s={s} chats={chats} cid={cid} onPick={id => { setCid(id); close() }} />}</Popover>
-          <button className="icon-btn" title="New conversation" aria-label="New conversation" onClick={() => setCid(newChat())}><Icon name="plus" /></button>
+          )}>{close => <ConvoMenu s={s} chats={chats} cid={chat?.id} onPick={id => { setCid(id); close() }} />}</Popover>
+          <button className="icon-btn" title="New conversation" aria-label="New conversation" onClick={() => setCid(emptyChat(getState()))}><Icon name="plus" /></button>
+          {cast.length > 0 && <Popover className="right" trigger={o => <button className="icon-btn" title="Interview a character" aria-label="Interview a character" onClick={o}><Icon name="person" /></button>}>{close => <div className="as-pick">
+            <span className="lbl as-pick-h">Interview a character</span>
+            {cast.map(e => <button key={e.id} className="menu-item" onClick={() => { close(); const id = interviewWith(getState(), e.id); if (id) setCid(id) }}><Av name={e.name} size={18} />{e.name}</button>)}
+          </div>}</Popover>}
           <button className="icon-btn" aria-label="Close the assistant" title={`Close (${MOD}J)`} onClick={onClose}><Icon name="close" /></button>
         </div>
         {isInterview ? <InterviewHead s={s} chat={chat} />
-          : <div className="as-sees" title="What the assistant sees besides the whole canon">
+          : <div className="as-sees" title="Where you are: the assistant starts here and reads whatever else it needs">
             <span className="lbl">Sees</span>
             {ctx.map(id => <a key={id} className="chip" href={'#' + hrefOf(s, id)} title={nameOf(s, id)}>{chipName(s, id)}</a>)}
             {pinned.filter(id => s.recs[id] && !ctx.includes(id)).map(id => <span key={id} className="chip on" title={nameOf(s, id)}>{chipName(s, id)}<button className="x" aria-label="Remove from what it sees" onClick={() => setPinned(p => p.filter(x => x !== id))}>×</button></span>)}
             <RecordPicker s={s} label="+ Add" exclude={[...ctx, ...pinned]} onPick={id => setPinned(p => [...p, id])} />
           </div>}
       </div>
-      {chat && (isInterview && ent ? <Interview key={chat.id} s={s} chat={chat} name={first(ent.name)} footer={footer} above={above} route={route} onBack={() => setCid(latestAssistant(getState()) || newChat())} />
-        : <ChatPane key={chat.id} s={s} chatId={chat.id} proposals queued={queued} onQueued={() => setQueued(undefined)} autoFocus={false} route={route} footer={footer} above={above}
-          system={() => { const st = getState(), r = location.hash.slice(1); return directorSystem(st, screenContext(st, r, [...routeContext(st, r).slice(1), ...pinned])) }}
-          placeholder="Ask about your canon, or say what to change…"
-          tools={suggest && <><span className="lbl">Interview a character:</span>
-            <Popover trigger={o => <button className="chip dash" onClick={o}>@{first(suggest.name)}</button>}>{close => <div className="as-pick">
-              {characters(s).map(e => <button key={e.id} className="menu-item" onClick={() => { close(); const id = interviewWith(getState(), e.id); if (id) setCid(id) }}>{e.name}</button>)}
-            </div>}</Popover></>}
-          empty={<div className="as-empty">
-            <p>The assistant has read your whole canon and sees the screen you’re on. Ask it anything, think out loud, or tell it what to change.</p>
-            <p>Edits to the text come back as suggestions in the editor. Changes to the canon come back as a list you can apply. Nothing changes until you accept it.</p>
-            <p>When it spots a plot hole or a contradiction, it raises a question instead of quietly fixing it.</p>
-          </div>}
-          starters={sceneRoute ? ['What is this scene missing?', 'Tighten the ending', 'Does anyone know something they shouldn’t here?'] : ['What are the weakest points in the story so far?', 'Which questions block the next scene?', 'Who knows what by the end?']} />)}
+      {!chat ? <FreshChat placeholder={placeholder} tools={tools} empty={empty} starters={starters} footer={footer} above={above} onSend={t => { setTyped(true); setQueued(t) }} />
+        : isInterview && ent ? <Interview key={chat.id} s={s} chat={chat} name={first(ent.name)} footer={footer} above={above} route={route} />
+        : <ChatPane key={chat.id} s={s} chatId={chat.id} proposals act apply={direct} queued={queued} onQueued={() => setQueued(undefined)} autoFocus={false} route={route} footer={footer} above={above}
+          system={o => { const st = getState(), r = location.hash.slice(1); return directorSystem(st, screenPointer(st, r, [...routeContext(st, r).slice(1), ...pinned]), o) }}
+          offline={() => { const st = getState(), r = location.hash.slice(1); return canonDigest(st) + '\n\n# The author is looking at (in full)\n\n' + screenContext(st, r, [...routeContext(st, r).slice(1), ...pinned]) }}
+          placeholder={placeholder} tools={tools} empty={empty} starters={starters} />}
     </aside>
   )
 }
 
-function ConvoMenu({ s, chats, cid, onPick }: { s: State; chats: Chat[]; cid?: string; onPick: (id: string) => void }) {
+/** A conversation not yet made: the same empty pane and composer; the first message makes it (Director). */
+function FreshChat({ placeholder, tools, empty, starters, footer, above, onSend }: {
+  placeholder: string; tools: React.ReactNode; empty: React.ReactNode; starters: string[]; footer: React.ReactNode; above?: React.ReactNode; onSend: (text: string) => void
+}) {
+  const [draft, setDraft] = useState('')
+  const send = (t: string) => { if (t.trim()) onSend(t) }
+  return (
+    <div className="chatpane">
+      <div className="as-scroll"><div className="chat">{empty}<div className="as-starters">{starters.map(t => <button key={t} className="chip" onClick={() => send(t)}>{t}</button>)}</div></div></div>
+      <div className="as-comp">
+        {above}
+        <div className="as-box">
+          <textarea value={draft} placeholder={placeholder} aria-label="Message" autoFocus onChange={e => setDraft(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(draft) } }} />
+          <div className="as-tools">{tools}<span className="grow" /><button className="btn pri sm" disabled={!draft.trim()} onClick={() => send(draft)}>Send</button></div>
+        </div>
+        <div className="as-foot">{footer}<span className="grow" /><span>↵ send · ⇧↵ new line</span></div>
+      </div>
+    </div>
+  )
+}
+
+function ConvoMenu({ s, chats, cid, onPick }: { s: State; chats: Chat[]; cid?: string; onPick: (id?: string) => void }) {
   const [who, setWho] = useState(false)
   const talks = chats.filter(c => c.mode === 'assistant'), interviews = chats.filter(c => c.mode === 'interview')
   const row = (c: Chat) => <button key={c.id} className={'menu-item as-convo-i' + (c.id === cid ? ' on' : '')} onClick={() => onPick(c.id)}>
@@ -130,49 +175,54 @@ function ConvoMenu({ s, chats, cid, onPick }: { s: State; chats: Chat[]; cid?: s
     {talks.map(row)}
     {interviews.length > 0 && <><span className="lbl as-pick-h">Interviews</span>{interviews.map(row)}</>}
     <div className="menu-sep" />
-    <button className="menu-item" onClick={() => onPick(newChat())}><Icon name="plus" size={14} />New conversation</button>
+    <button className="menu-item" onClick={() => onPick(emptyChat(getState()))}><Icon name="plus" size={14} />New conversation</button>
     <button className="menu-item" onClick={() => setWho(true)}><Icon name="person" size={14} />Interview a character…</button>
-    {cid && <><div className="menu-sep" /><button className="menu-item danger" onClick={() => { const next = chats.find(c => c.id !== cid && c.mode === 'assistant')?.id; tx('Delete conversation', () => remove(cid)); onPick(next || newChat()) }}>Delete this conversation</button></>}
+    {cid && <><div className="menu-sep" /><button className="menu-item danger" onClick={() => { const next = chats.find(c => c.id !== cid && c.mode === 'assistant')?.id; tx('Delete conversation', () => remove(cid)); onPick(next) }}>Delete this conversation</button></>}
   </div>
 }
 
+/** Who you're talking to, and how much they know: the interview's one setting. */
 function InterviewHead({ s, chat }: { s: State; chat: Chat }) {
   const e = get(s, chat.entity, 'entity')
-  if (!e) return <div className="as-sees"><span className="lbl">This character was deleted.</span></div>
+  if (!e) return <div className="as-iv"><span className="small muted">This character was deleted.</span></div>
   return (
-    <div className="as-sees as-iv">
-      <span className="lbl">In character as</span><a className="chip" href={'#' + hrefOf(s, e.id)}>{e.name}</a>
-      <span className="lbl">knowing</span>
-      <select className="f chip-select" value={chat.asOf || ''} aria-label="What they know" onChange={ev => update<'chat'>(chat.id, x => { x.asOf = ev.target.value || undefined })}>
-        <option value="">everything</option>
-        {stories(s).map(st => <optgroup key={st.id} label={st.title}>
-          <option value={st.id}>as of the start of {st.title}</option>
-          {scenesOf(s, st.id).map(sc => <option key={sc.id} value={sc.id}>as of “{sc.title}”</option>)}
-        </optgroup>)}
-      </select>
+    <div className="as-iv">
+      <Av name={e.name} size={32} />
+      <div className="as-iv-t">
+        <a href={'#' + hrefOf(s, e.id)} title="Open their sheet">{e.name}</a>
+        <select className="f plain as-iv-when" value={chat.asOf || ''} aria-label="What they know" title="They answer knowing only this much of the story"
+          onChange={ev => update<'chat'>(chat.id, x => { x.asOf = ev.target.value || undefined })}>
+          <option value="">Knows everything</option>
+          {stories(s).map(st => <optgroup key={st.id} label={st.title}>
+            <option value={st.id}>Knows up to the start of {st.title}</option>
+            {scenesOf(s, st.id).map(sc => <option key={sc.id} value={sc.id}>Knows up to “{sc.title || 'Untitled scene'}”</option>)}
+          </optgroup>)}
+        </select>
+      </div>
     </div>
   )
 }
 
 /** An interview is a conversation with a persona; afterwards the assistant proposes what it turned up. */
-function Interview({ s, chat, name, footer, above, route, onBack }: { s: State; chat: Chat; name: string; footer: React.ReactNode; above?: React.ReactNode; route: string; onBack: () => void }) {
+function Interview({ s, chat, name, footer, above, route }: { s: State; chat: Chat; name: string; footer: React.ReactNode; above?: React.ReactNode; route: string }) {
   const job = useJob()
   const [found, setFound] = useState<Proposal[]>([])
-  const learn = () => job.run('Looking for what’s new…', async sig => {
+  const [none, setNone] = useState(false)
+  const learn = () => job.run('Looking for what’s new…', async (sig, progress) => {
     const st = getState(), e = get(st, chat.entity, 'entity')!
-    const out = (await completeJSON<Proposal[]>('assist', discoveries(st, e, get(st, chat.id, 'chat')!.messages), sig)).map(p => normalizeProposal(getState(), p))
+    const out = (await completeJSON<Proposal[]>('assist', discoveries(st, e, get(st, chat.id, 'chat')!.messages), sig, withCanon(progress))).map(p => normalizeProposal(getState(), p))
     setFound(out)
-    if (!out.length) job.setErr('Nothing new for the canon in this interview yet.')
+    setNone(!out.length)
   })
   const after = chat.messages.length >= 2 && <div className="as-learn">
     {!found.length && <button className="btn sm soft" disabled={!!job.busy} onClick={learn}><Spark size={12} />Suggest canon changes from this interview</button>}
+    {none && !found.length && !job.busy && <p className="small muted">Nothing new for the canon in this interview yet.</p>}
     <JobStatus job={job} />
-    <ProposedChanges s={s} items={found} onChange={setFound} title={`What the interview with ${name} turned up`} />
+    <ProposedChanges s={s} items={found} onChange={setFound} title={`What the interview with ${name} turned up`} onRetry={learn} busy={!!job.busy} />
   </div>
   return <ChatPane s={s} chatId={chat.id} persona={name} autoFocus={false} route={route} footer={footer} above={above} after={after}
     system={() => { const st = getState(); return interviewSystem(st, get(st, chat.entity, 'entity')!, get(st, chat.id, 'chat')?.asOf) }}
     placeholder={`Ask ${name} something…`}
-    tools={<button className="chip" onClick={onBack}><Icon name="left" size={12} />Back to the assistant</button>}
     empty={<div className="as-empty"><p>{name} answers in character, in their own voice, knowing only what they would know. Ask about motives, evasions, small details. Afterwards, the assistant turns what’s new into changes you can apply.</p></div>}
     starters={['What do you want more than anything?', 'Who do you trust, really?', 'What are you not telling me?', 'Describe your morning.']} />
 }

@@ -1,10 +1,11 @@
 import { useState, type DragEvent, type ReactNode } from 'react'
 import {
   update, create, remove, tx, get, getState, events, eventCode, stories, scenesOf, allScenes, nameOf, knowers, plainFacts, readerLearns, questionsAbout,
-  newFact, nextAt, sceneRef, entities,
+  newFact, nextAt, sceneRef, entities, isApplied,
   type State, type Fact, type Proposal,
 } from '../store.ts'
 import { completeJSON } from '../ai.ts'
+import { withCanon } from '../tools.ts'
 import { suggestFacts, normalizeProposal } from '../prompts.ts'
 import { Bar, AssistMenu, ProposedChanges, Popover, Icon, JobStatus, useJob, Empty, go, toggle } from '../ui.tsx'
 import { RecordPicker, History, KnowledgeChip, Av, factCode, findProblemsInto, AIButton, kindLabel } from './shared.tsx'
@@ -45,12 +46,13 @@ export function TimelineView({ s, sel, lens = 'stories' }: { s: State; sel?: str
   const job = useJob()
   const [props, setProps] = useState<Proposal[]>([])
   const f = get(s, sel, 'fact')
-  const suggest = () => job.run('Looking for secrets and misbeliefs…', async sig => {
-    const out = (await completeJSON<Proposal[]>('assist', suggestFacts(getState()), sig)).map(p => normalizeProposal(getState(), p))
+  const suggest = () => job.run('Looking for secrets and misbeliefs…', async (sig, progress) => {
+    const before = props.filter(p => !isApplied(getState(), p)).map(p => String((p.data as { text?: string } | undefined)?.text || ''))
+    const out = (await completeJSON<Proposal[]>('assist', suggestFacts(getState(), before), sig, withCanon(progress))).map(p => normalizeProposal(getState(), p))
     setProps(out)
     if (!out.length) job.setErr('Nothing to add: the canon already covers it.')
   })
-  const problems = () => job.run('Looking for problems in the timeline…', sig => findProblemsInto(undefined, sig).then(() => {}))
+  const problems = () => job.run('Looking for problems in the timeline…', (sig, p) => findProblemsInto(undefined, sig, p).then(() => {}))
   const empty = !events(s).length && !plainFacts(s).length
   return (
     <>
@@ -72,7 +74,7 @@ export function TimelineView({ s, sel, lens = 'stories' }: { s: State; sel?: str
       <div className="tl-page">
         <div className="tl-main">
           <JobStatus job={job} />
-          <ProposedChanges s={s} items={props} onChange={setProps} title="Suggested facts" />
+          <ProposedChanges s={s} items={props} onChange={setProps} title="Suggested facts" onRetry={suggest} busy={!!job.busy} />
           {empty ? <Empty title="Nothing on the timeline yet">
             <p>An event is a fact with a place in world order: it happens, it has causes, and characters know about it or don’t. An undated fact is true throughout, like a secret.</p>
             <div className="row"><button className="btn pri" onClick={() => addEvent(lens)}>Add the first event</button><button className="btn" onClick={() => addFact(lens)}>Add a fact</button></div>
@@ -175,6 +177,9 @@ function KnowledgeTable({ s, sel }: { s: State; sel?: string }) {
   const base = knowers(s).map(e => e.id)
   const who = [...base, ...extra.filter(id => get(s, id, 'entity') && !base.includes(id))]
   const cols = `26px minmax(180px, 1.5fr) repeat(${who.length}, minmax(116px, 1fr)) 84px minmax(130px, 1fr)`
+  // In a column with nothing decided yet, "+ Set" shows without hovering: an empty column would look like there is nothing to do.
+  const all = [...plainFacts(s), ...events(s)]
+  const bare = new Set(who.filter(k => !all.some(f => f.knows[k]?.state)))
   const reader = (f: Fact) => {
     const r = readerLearns(s, f.id)
     if (r) return <a className="tl-rl" href={'#scene/' + r.id} onClick={e => e.stopPropagation()}><span>{sceneRef(s, r).replace(' · ', '·')}</span>{r.title}</a>
@@ -184,7 +189,7 @@ function KnowledgeTable({ s, sel }: { s: State; sel?: string }) {
     <div key={f.id} role="row" className={'tl-row k' + (f.id === sel ? ' sel' : '')} style={{ gridTemplateColumns: cols }} onClick={() => go(route('knowledge', f.id === sel ? undefined : f.id))}>
       <div />
       <div className="tl-ev" role="cell"><span className="top"><Code s={s} f={f} on={f.id === sel} /><b className="clip">{f.text || 'Untitled'}</b></span></div>
-      {who.map(k => <div key={k} className="tl-kc" role="cell" onClick={e => e.stopPropagation()}><KnowledgeChip s={s} f={f} who={k} withNote /></div>)}
+      {who.map(k => <div key={k} className={'tl-kc' + (bare.has(k) ? ' bare' : '')} role="cell" onClick={e => e.stopPropagation()}><KnowledgeChip s={s} f={f} who={k} withNote /></div>)}
       <div />
       <div role="cell">{reader(f)}</div>
     </div>
@@ -227,6 +232,10 @@ function Inspector({ s, f, lens }: { s: State; f: Fact; lens: Lens }) {
   const who = Object.keys(f.knows).filter(k => get(s, k, 'entity'))
   const qs = questionsAbout(s, f.id).filter(q => !q.answer && !q.dismissed)
   const job = useJob()
+  // Just added from the toolbar: the title is ready to type over.
+  const fresh = /^New (event|fact)$/.test(f.text)
+  // Someone just added to "Who knows": their editor opens right away.
+  const [added, setAdded] = useState<string>()
   const close = () => go(route(lens))
   const addDate = () => tx(`Add a date to ${code}`, () => edit(x => { x.at = nextAt(getState()); x.causes = [] }))
   const removeDate = () => tx(`Remove the date from ${code}`, () => edit(x => { delete x.at; x.causes = [] }))
@@ -248,7 +257,7 @@ function Inspector({ s, f, lens }: { s: State; f: Fact; lens: Lens }) {
         </Popover>
         <button className="icon-btn" aria-label="Close" title="Close" onClick={close}><Icon name="close" /></button>
       </div>
-      <textarea className="inline tl-title" value={f.text} placeholder={dated ? 'What happens' : 'What is true'} aria-label={dated ? 'Event' : 'Fact'} onChange={e => edit(x => { x.text = e.target.value })} />
+      <textarea className="inline tl-title" value={f.text} autoFocus={fresh} onFocus={e => { if (fresh) e.target.select() }} placeholder={dated ? 'What happens' : 'What is true'} aria-label={dated ? 'Event' : 'Fact'} onChange={e => edit(x => { x.text = e.target.value })} />
       <textarea className="inline tl-detail" value={f.detail} placeholder={dated ? 'How it happens, what it changes' : 'Detail'} aria-label="Detail" onChange={e => edit(x => { x.detail = e.target.value })} />
       {dated && <Field label="Caused by">
         <div className="tl-chips">
@@ -268,10 +277,10 @@ function Inspector({ s, f, lens }: { s: State; f: Fact; lens: Lens }) {
         {who.map(k => (
           <div key={k} className="tl-kr">
             <span className="grow"><a href={'#world/' + k}><b>{nameOf(s, k)}</b></a>{f.knows[k]?.note && <span className="small muted" style={{ display: 'block' }}>{f.knows[k].note}</span>}</span>
-            <KnowledgeChip s={s} f={f} who={k} />
+            <KnowledgeChip s={s} f={f} who={k} open={k === added} />
           </div>
         ))}
-        <div><RecordPicker s={s} kinds={['entity']} label="+ Someone" exclude={who} onPick={id => tx(`Track what ${nameOf(s, id)} knows`, () => edit(x => { x.knows[id] = { state: '' } }), false)} /></div>
+        <div><RecordPicker s={s} kinds={['entity']} label="+ Someone" exclude={who} onPick={id => { tx(`Track what ${nameOf(s, id)} knows`, () => edit(x => { x.knows[id] = { state: '' } }), false); setAdded(id) }} /></div>
         {!who.length && !entities(s).length && <span className="small muted">Add characters in World to track what they know.</span>}
       </Field>
       <Field label="Shown in">
@@ -289,7 +298,7 @@ function Inspector({ s, f, lens }: { s: State; f: Fact; lens: Lens }) {
         <div className="row nowrap">
           {!qs.length && <span className="small muted grow">None open</span>}
           {qs.length > 0 && <span className="grow" />}
-          <AIButton label="Find problems" busy={job.busy} onClick={() => job.run('Looking for problems…', sig => findProblemsInto(f.id, sig).then(() => {}))} />
+          <AIButton label="Find problems" busy={job.busy} onClick={() => job.run('Looking for problems…', (sig, p) => findProblemsInto(f.id, sig, p).then(() => {}))} />
         </div>
         {job.err && <JobStatus job={job} />}
       </Field>

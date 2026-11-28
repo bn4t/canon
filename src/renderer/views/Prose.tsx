@@ -154,6 +154,14 @@ function holdCaret(t: HTMLTextAreaElement, back: HTMLElement) {
   sc.scrollTop += r.top + r.height / 2 - (box.top + box.height * 0.45)
 }
 
+/** Put the caret at `at` in a field that just mounted (focus mode in or out) and bring its line into view. */
+export function showCaret(t: HTMLTextAreaElement, at: number) {
+  const i = Math.max(0, Math.min(at, t.value.length))
+  t.focus({ preventScroll: true }); t.setSelectionRange(i, i)
+  const back = t.parentElement?.querySelector<HTMLElement>('.pf-back')
+  if (back) requestAnimationFrame(() => holdCaret(t, back))
+}
+
 // ---------------- the field ----------------
 
 export interface ProseFieldProps {

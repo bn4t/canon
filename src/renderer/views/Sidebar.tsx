@@ -109,7 +109,7 @@ function useExpanded(s: State, view: string, a?: string) {
   useEffect(() => { if (path.some(id => m[id] === false)) setM(x => save({ ...x, ...Object.fromEntries(path.map(id => [id, true])) })) }, [path.join()]) // eslint-disable-line react-hooks/exhaustive-deps
   const isOpen = (id: string, dflt: boolean) => m[id] ?? (path.includes(id) || dflt)
   const toggle = (id: string, dflt: boolean) => setM(x => save({ ...x, [id]: !(x[id] ?? (path.includes(id) || dflt)) }))
-  const open = (id: string) => setM(x => save({ ...x, [id]: true }))
+  const open = (...ids: string[]) => setM(x => save({ ...x, ...Object.fromEntries(ids.map(id => [id, true])) }))
   return { isOpen, toggle, open }
 }
 
@@ -130,7 +130,11 @@ function Manuscript({ s, view, a }: { s: State; view: string; a?: string }) {
     onDragEnd: () => { dragging = undefined; setOver(undefined) },
   })
   const dropCls = (id: string) => (over?.id === id ? (over.how === 'before' ? ' drag-over' : ' drop-into') : '')
-  const created = (id: string) => { ex.open(id); setRenaming(id) }
+  // A heading added from a menu: open the rows above it too (a collapsed story would hide it), then rename it in place.
+  const created = (id: string) => { const now = getState(), sec = get(now, id, 'section'); ex.open(...[sec?.story, partOf(now, id)?.id, id].filter((x): x is string => !!x)); setRenaming(id) }
+  const renameInput = (value: string, label: string, set: (v: string) => void) =>
+    <input className="tree-rename" autoFocus value={value} aria-label={label} onFocus={e => e.target.select()} onChange={e => set(e.target.value)} onBlur={() => setRenaming(undefined)}
+      onKeyDown={e => { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); setRenaming(undefined) } }} />
 
   const sceneRow = (sc: Scene, n: number) => (
     <TreeRow key={sc.id} s={s} id={sc.id}>{menu => (
@@ -152,9 +156,7 @@ function Manuscript({ s, view, a }: { s: State; view: string; a?: string }) {
             <div className={'tree-sec tree-row' + (part ? ' part' : '') + (at('text', sec.id) ? ' on' : '') + dropCls(sec.id)} onContextMenu={menu} {...rowProps(part ? 'part' : 'chapter', sec.id, () => sectionWithContents(getState(), sec.id), sec.title)}>
               <button className={'disc' + (open ? ' open' : '')} aria-label={open ? `Collapse ${sec.title}` : `Expand ${sec.title}`} aria-expanded={open} onClick={() => ex.toggle(sec.id, part)}><Icon name="chevron" size={12} /></button>
               {renaming === sec.id
-                ? <input className="tree-rename" autoFocus value={sec.title} aria-label={part ? 'Part title' : 'Chapter title'} onFocus={e => e.target.select()}
-                  onChange={e => update<'section'>(sec.id, x => { x.title = e.target.value })} onBlur={() => setRenaming(undefined)}
-                  onKeyDown={e => { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); setRenaming(undefined) } }} />
+                ? renameInput(sec.title, part ? 'Part title' : 'Chapter title', v => update<'section'>(sec.id, x => { x.title = v }))
                 : <a href={'#text/' + sec.id} className="grow clip" title={part ? 'Read the whole part' : 'Read the whole chapter'} onDoubleClick={e => { e.preventDefault(); setRenaming(sec.id) }}>{nameOf(s, sec.id)}</a>}
               <small title={`${inside.length} ${inside.length === 1 ? 'scene' : 'scenes'} · ${w.toLocaleString()} ${w === 1 ? 'word' : 'words'}`}>{inside.length}</small>
             </div>)}
@@ -174,10 +176,12 @@ function Manuscript({ s, view, a }: { s: State; view: string; a?: string }) {
         const open = ex.isOpen(st.id, false)
         return (
           <div key={st.id} className="tree">
-            <TreeRow s={s} id={st.id} onCreated={created}>{menu => (
+            <TreeRow s={s} id={st.id} onRename={() => setRenaming(st.id)} onCreated={created}>{menu => (
               <div className={'tree-story tree-row' + (at('story', st.id) || at('text', st.id) ? ' on' : '') + dropCls(st.id)} onContextMenu={menu} {...rowProps('story', st.id, () => [], st.title)}>
                 <button className={'disc' + (open ? ' open' : '')} aria-label={open ? `Collapse ${st.title}` : `Expand ${st.title}`} aria-expanded={open} onClick={() => ex.toggle(st.id, false)}><Icon name="chevron" size={12} /></button>
-                <a href={'#story/' + st.id} className="grow clip" title="Open the outline">{st.title || 'Untitled story'}</a>
+                {renaming === st.id
+                  ? renameInput(st.title, 'Story title', v => update<'story'>(st.id, x => { x.title = v }))
+                  : <a href={'#story/' + st.id} className="grow clip" title="Open the outline (double-click to rename)" onDoubleClick={e => { e.preventDefault(); setRenaming(st.id) }}>{st.title || 'Untitled story'}</a>}
                 <small>{scs.length}</small>
               </div>)}
             </TreeRow>

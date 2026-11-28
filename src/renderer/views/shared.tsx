@@ -1,27 +1,16 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  update, remove, tx, create, get, getState, list, nameOf, entities, events, plainFacts, stories, scenesOf, allScenes, newQuestion, eventCode, showToast, QKINDS, GUIDE_KINDS,
+  hrefOf, update, remove, tx, create, get, getState, list, nameOf, entities, events, plainFacts, stories, scenesOf, allScenes, newQuestion, eventCode, showToast, QKINDS, GUIDE_KINDS,
   type State, type Question, type Guide, type GuideKind, type Fact, type KCell, type KState,
 } from '../store.ts'
 import { completeJSON, useAI, aiReady } from '../ai.ts'
+import { withCanon } from '../tools.ts'
 import { findProblems, normalizeProposal, type FoundQ } from '../prompts.ts'
 import { useJob, JobStatus, Popover, ConnectPrompt, Spark, Icon, go, ago } from '../ui.tsx'
 import './timeline.css'
 import './questions.css'
 
-/** Where a record lives in the app. */
-export function hrefOf(s: State, id: string): string {
-  const r = s.recs[id]
-  if (!r) return ''
-  if (r.kind === 'entity') return 'world/' + id
-  if (r.kind === 'fact') return 'timeline/' + id
-  if (r.kind === 'story') return 'story/' + id
-  if (r.kind === 'scene') return 'scene/' + id
-  if (r.kind === 'question') return 'questions/' + id
-  if (r.kind === 'section') return 'text/' + id
-  if (r.kind === 'research') return 'research/' + id
-  return ''
-}
+export { hrefOf } from '../store.ts'
 export const RecLink = ({ s, id }: { s: State; id: string }) => <a className="chip" href={'#' + hrefOf(s, id)}>{nameOf(s, id) || 'Missing'}</a>
 
 /** Pick any record (entities, events, facts, stories, scenes) with a filter box. */
@@ -39,9 +28,18 @@ function PickList({ s, exclude, kinds, onPick }: { s: State; exclude: string[]; 
     ...(kinds.includes('research') ? list(s, 'research').sort((a, b) => b.at.localeCompare(a.at)).map(x => ({ id: x.id, g: 'Research', n: x.title })) : []),
   ].filter(x => !exclude.includes(x.id)), [s, exclude, kinds])
   const hits = all.filter(x => x.n.toLowerCase().includes(q.toLowerCase())).slice(0, 60)
-  return <div className="stack" style={{ gap: 4, width: 300 }}>
-    <input className="f" autoFocus placeholder="Filter" value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && hits[0]) onPick(hits[0].id) }} />
-    {hits.map((h, i) => <button key={h.id} className="menu-item" onClick={() => onPick(h.id)}>{(i === 0 || hits[i - 1].g !== h.g) && <span className="lbl" style={{ width: 52 }}>{h.g}</span>}{!(i === 0 || hits[i - 1].g !== h.g) && <span style={{ width: 52 }} />}<span className="clip">{h.n}</span></button>)}
+  // ↑/↓ in the filter move the active row; Enter picks it.
+  const [act, setAct] = useState(0)
+  const cur = Math.min(act, hits.length - 1)
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => { box.current?.querySelector('.menu-item.on')?.scrollIntoView({ block: 'nearest' }) }, [cur])
+  const key = (e: React.KeyboardEvent) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (hits.length) setAct((cur + (e.key === 'ArrowDown' ? 1 : hits.length - 1)) % hits.length) }
+    else if (e.key === 'Enter' && hits[cur]) { e.preventDefault(); onPick(hits[cur].id) }
+  }
+  return <div ref={box} className="stack" style={{ gap: 4, width: 300 }}>
+    <input className="f" autoFocus placeholder="Filter" value={q} aria-label="Filter" onChange={e => { setQ(e.target.value); setAct(0) }} onKeyDown={key} />
+    {hits.map((h, i) => <button key={h.id} className={'menu-item' + (i === cur ? ' on' : '')} onMouseEnter={() => setAct(i)} onClick={() => onPick(h.id)}>{(i === 0 || hits[i - 1].g !== h.g) && <span className="lbl" style={{ width: 52 }}>{h.g}</span>}{!(i === 0 || hits[i - 1].g !== h.g) && <span style={{ width: 52 }} />}<span className="clip">{h.n}</span></button>)}
     {!hits.length && <p className="muted small" style={{ padding: 8 }}>Nothing matches.</p>}
   </div>
 }
@@ -103,12 +101,12 @@ export function KnowledgeEditor({ s, f, who }: { s: State; f: Fact; who: string 
   )
 }
 
-/** A knowledge state as a pill that opens the editor. Empty cells stay empty: "+ Set" shows on hover. */
-export function KnowledgeChip({ s, f, who, withNote }: { s: State; f: Fact; who: string; withNote?: boolean }) {
+/** A knowledge state as a pill that opens the editor. Empty cells stay empty: "+ Set" shows on hover. `open`: start with the editor open (someone just added). */
+export function KnowledgeChip({ s, f, who, withNote, open }: { s: State; f: Fact; who: string; withNote?: boolean; open?: boolean }) {
   const c = f.knows[who]
   const st = c?.state || ''
   return <>
-    <Popover trigger={o => st
+    <Popover initialOpen={open} trigger={o => st
       ? <button className={'kst ' + st} title={c?.note} onClick={o}>{kLabel(st)}{c?.from && st !== 'never' ? ` · ${nameOf(s, c.from)}` : ''}</button>
       : <button className={'kst-set' + (c?.note ? ' has' : '')} onClick={o}>{c?.note ? 'Not decided' : '+ Set'}</button>}>
       {() => <KnowledgeEditor s={s} f={f} who={who} />}
@@ -137,8 +135,8 @@ export function QuestionCard({ s, q, compact }: { s: State; q: Question; compact
 }
 
 /** Look for plot holes, contradictions and open questions; they land in Questions (one undo step). Returns the new question ids. */
-export async function findProblemsInto(focus: string | undefined, signal: AbortSignal): Promise<string[]> {
-  const out = await completeJSON<FoundQ[]>('check', findProblems(getState(), focus), signal)
+export async function findProblemsInto(focus: string | undefined, signal: AbortSignal, progress?: (l: string) => void): Promise<string[]> {
+  const out = await completeJSON<FoundQ[]>('check', findProblems(getState(), focus), signal, withCanon(progress))
   const ids: string[] = []
   tx(`Find problems: ${out.length} question${out.length === 1 ? '' : 's'}`, () => {
     for (const f of out) ids.push(create('question', newQuestion({
@@ -157,7 +155,7 @@ export function FindProblems({ s: _s, focus, label = 'Find problems' }: { s: Sta
   const job = useJob()
   return (
     <div className="stack" style={{ gap: 6 }}>
-      <div><AIButton label={label} busy={job.busy} onClick={() => job.run('Looking for problems…', sig => findProblemsInto(focus, sig).then(() => {}))} /></div>
+      <div><AIButton label={label} busy={job.busy} onClick={() => job.run('Looking for problems…', (sig, p) => findProblemsInto(focus, sig, p).then(() => {}))} /></div>
       {job.err && <JobStatus job={job} />}
     </div>
   )
@@ -195,15 +193,16 @@ export { ChatPane } from './Chat.tsx'
 
 export const openCount = (s: State) => list(s, 'question').filter(q => !q.answer && !q.dismissed).length
 
-/** One guide: kind, title, and its text (long texts start collapsed). */
-export function GuideRow({ g }: { g: Guide }) {
+/** One guide: kind, title, and its text (long texts start collapsed). `fresh`: just added, so its title is focused and selected, ready to type over. */
+export function GuideRow({ g, fresh }: { g: Guide; fresh?: boolean }) {
   const long = g.text.length > 600
   const [open, setOpen] = useState(!long)
   return (
     <div className="guide">
       <div className="row nowrap">
         <select className="f chip-select" value={g.use} aria-label="Kind" onChange={e => update<'guide'>(g.id, x => { x.use = e.target.value as GuideKind })}>{GUIDE_KINDS.map(k => <option key={k.id} value={k.id}>{k.label}</option>)}</select>
-        <input className="inline" style={{ fontWeight: 600 }} value={g.title} aria-label="Guide title" onChange={e => update<'guide'>(g.id, x => { x.title = e.target.value })} />
+        <input className="inline" style={{ fontWeight: 600 }} value={g.title} aria-label="Guide title" autoFocus={fresh} onFocus={e => { if (fresh) { e.target.select(); e.target.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) } }}
+          onChange={e => update<'guide'>(g.id, x => { x.title = e.target.value })} />
         {long && <button className="btn sm ghost" onClick={() => setOpen(o => !o)}>{open ? 'Collapse' : `Show · ${g.text.length.toLocaleString()} characters`}</button>}
         <button className="x" aria-label="Delete guide" title="Delete guide" onClick={() => tx(`Delete guide “${g.title}”`, () => remove(g.id))}>×</button>
       </div>
@@ -211,4 +210,15 @@ export function GuideRow({ g }: { g: Guide }) {
         placeholder={g.use === 'banned' ? 'One phrase per line' : g.use === 'rule' ? 'One short instruction' : 'How to write within this scope'} onChange={e => update<'guide'>(g.id, x => { x.text = e.target.value })} />}
     </div>
   )
+}
+
+/** A comma-separated list edited as text. The typed text is kept while editing, so "a, " keeps its comma and the caret stays put;
+ *  the list itself updates as you type, without empty values. Spread the result onto the input. */
+export function useListDraft(items: string[], set: (xs: string[]) => void) {
+  const [draft, setDraft] = useState<string>()
+  return {
+    value: draft ?? items.join(', '),
+    onChange: (v: string) => { setDraft(v); const next = v.split(',').map(x => x.trim()).filter(Boolean); if (next.join('\0') !== items.join('\0')) set(next) },
+    onBlur: () => setDraft(undefined),
+  }
 }

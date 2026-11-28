@@ -2,7 +2,7 @@
 // margin notes, World sheets, Research and guides. A search can be kept as a smart collection of the scenes it matches.
 import { useMemo, useState } from 'react'
 import { update, tx, stories, allScenes, sceneRef, pushSnapshot, list, get, entities, typeDef, uid, researchOf, type State, type Scene } from '../store.ts'
-import { PageHead, go, openSettings, stored, store } from '../ui.tsx'
+import { PageHead, Icon, go, openSettings, stored, store } from '../ui.tsx'
 import { findMatches, replaceOne, replaceAll, replacement, type FindOpts, type Match } from '../find.ts'
 import './find.css'
 
@@ -56,7 +56,8 @@ export function FindView({ s }: { s: State }) {
   const [scopes, setScopesRaw] = useState<Scope[]>(() => stored('canon.find.scopes', 'prose').split(',').filter(x => SCOPES.some(y => y.id === x)) as Scope[])
   const setScopes = (xs: Scope[]) => { setScopesRaw(xs); store('canon.find.scopes', xs.join(',')) }
   const [story, setStory] = useState('')
-  const replacing = repl !== ''
+  // An explicit switch, not "the replace box has text": replacing with nothing (deleting every match) is a real use.
+  const [replacing, setReplacing] = useState(false)
   const fields = scopes.filter((x): x is Field => EDITABLE.includes(x))
 
   const { results, hits, err } = useMemo(() => {
@@ -94,11 +95,12 @@ export function FindView({ s }: { s: State }) {
         <div className="card">
           <div className="grid3">
             <label className="field"><span className="lbl">Find</span><input className="f" autoFocus value={q} onChange={e => setQ(e.target.value)} /></label>
-            <label className="field"><span className="lbl">Replace with</span><input className="f" value={repl} placeholder={o.regex ? 'Use $1 for groups' : ''} onChange={e => setRepl(e.target.value)} /></label>
+            {replacing && <label className="field"><span className="lbl">Replace with</span><input className="f" autoFocus value={repl} placeholder={o.regex ? 'Use $1 for groups' : 'Nothing: removes the matches'} onChange={e => setRepl(e.target.value)} /></label>}
             <label className="field"><span className="lbl">In</span>
               <select className="f" value={story} onChange={e => setStory(e.target.value)}><option value="">The whole project</option>{stories(s).map(st => <option key={st.id} value={st.id}>{st.title}</option>)}</select></label>
           </div>
           <div className="row">
+            <button className={'btn sm' + (replacing ? ' soft' : ' ghost')} aria-pressed={replacing} title="Show the replace box" onClick={() => setReplacing(r => !r)}><Icon name="replace" size={14} />Replace</button>
             {opt('matchCase', 'Match case')}{opt('wholeWord', 'Whole word')}{opt('regex', 'Regex')}
             <span className="grow" />
             {q.trim() && <button className="btn sm ghost" disabled={!!o.regex} title={o.regex ? 'Collections match plain text, not regular expressions' : 'A collection of the scenes whose title, card or text contains this. It updates as you write.'} onClick={keep}>Save as collection</button>}

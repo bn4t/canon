@@ -8,7 +8,7 @@ import { saveSettings, refreshStatus, completeJSON, useAI, modelFor, fallsBack, 
 import { projectFromBackground, normalizeProposal } from '../prompts.ts'
 import { compile, FORMATS, type Format } from '../compile.ts'
 import { SettingsGroup, Area, Popover, useJob, JobStatus, ProposedChanges, ConnectPrompt, Spark, Icon, savedToast, closeSettings, openSettings, getAppearance, applyAppearance, type SettingsSection, type Appearance } from '../ui.tsx'
-import { GuideRow } from './shared.tsx'
+import { GuideRow, useListDraft } from './shared.tsx'
 import { TypesView } from './World.tsx'
 import { ExportSection, BookSection } from './Export.tsx'
 import { BackupsSection } from './Projects.tsx'
@@ -25,7 +25,8 @@ const editProject = (fn: (x: Project) => void) => update<'project'>('project', f
 
 /** Settings: one window, sections down the side. Opened from the sidebar, the project menu, ⌘, and wherever a screen needs it. */
 export function SettingsWindow({ s, section }: { s: State; section: SettingsSection }) {
-  useEffect(() => { const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && !(e.target as Element).closest?.('.pop')) closeSettings() }; addEventListener('keydown', k); return () => removeEventListener('keydown', k) }, [])
+  // A field or popover that used Escape itself (cancelling a key, closing a menu) prevents the default: Settings stays open.
+  useEffect(() => { const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && !e.defaultPrevented && !(e.target as Element).closest?.('.pop')) closeSettings() }; addEventListener('keydown', k); return () => removeEventListener('keydown', k) }, [])
   const cur = SECTIONS.flatMap(g => g.items).find(i => i[0] === section) || SECTIONS[0].items[0]
   return (
     <div className="overlay settings-overlay" onMouseDown={closeSettings}>
@@ -220,7 +221,8 @@ function Guides({ s }: { s: State }) {
   const shown = scopes.filter(sc => sc === 'project' || used.has(sc))
   const [scope, setScope] = useState('project')
   const [kind, setKind] = useState<GuideKind>('style')
-  const add = (sc: string, k: GuideKind) => tx('Add guide', () => { create('guide', { use: k, scope: sc, title: GUIDE_KINDS.find(x => x.id === k)!.label, text: '' }) }, false)
+  const [fresh, setFresh] = useState<string>()
+  const add = (sc: string, k: GuideKind) => { let id = ''; tx('Add guide', () => { id = create('guide', { use: k, scope: sc, title: GUIDE_KINDS.find(x => x.id === k)!.label, text: '' }) }, false); setFresh(id) }
   return (
     <>
       <p className="small muted">Guides go with every draft and check in their scope. A character’s voice is a style guide scoped to them; it also shows on their sheet.</p>
@@ -238,7 +240,7 @@ function Guides({ s }: { s: State }) {
           <Group key={sc} label={scopeName(s, sc)} aside={<><button className="btn sm ghost" onClick={() => add(sc, 'rule')}>+ Rule</button><button className="btn sm ghost" onClick={() => add(sc, 'style')}>+ Style</button></>}>
             <div className="set-box pad stack">
               {!gs.length && <p className="small muted">None yet.</p>}
-              {gs.map(g => <GuideRow key={g.id} g={g} />)}
+              {gs.map(g => <GuideRow key={g.id} g={g} fresh={g.id === fresh} />)}
             </div>
           </Group>
         )
@@ -297,12 +299,19 @@ function Statuses({ s }: { s: State }) {
   )
 }
 
+function Choices({ options, onChange }: { options: string[]; onChange: (xs: string[]) => void }) {
+  const d = useListDraft(options, onChange)
+  return <input className="f" value={d.value} placeholder="Choices, comma-separated" aria-label="Choices" onChange={e => d.onChange(e.target.value)} onBlur={d.onBlur} />
+}
+
 const KINDS: { id: FieldKind; label: string }[] = [{ id: 'text', label: 'Text' }, { id: 'check', label: 'Checkbox' }, { id: 'list', label: 'Choice' }, { id: 'date', label: 'Date' }]
 
 function Labels({ s }: { s: State }) {
   const p = project(s)
   const fields = p.sceneFields || []
   const setField = (i: number, patch: Partial<MetaField>) => editProject(x => { x.sceneFields![i] = { ...x.sceneFields![i], ...patch } })
+  const [fresh, setFresh] = useState<string>()
+  const addField = () => { const key = uid('fld'); tx('Add scene field', () => editProject(x => { x.sceneFields = [...(x.sceneFields || []), { key, label: '', kind: 'text' }] }), false); setFresh(key) }
   return (
     <>
       <Statuses s={s} />
@@ -313,14 +322,14 @@ function Labels({ s }: { s: State }) {
             <input className="f" value={p.labels?.[l] || ''} placeholder={l[0].toUpperCase() + l.slice(1)} aria-label={`Name for ${l}`} onChange={e => editProject(x => { x.labels = { ...x.labels, [l]: e.target.value } })} /></label>
         ))}</div>
       </Group>
-      <Group label="Scene fields" aside={<button className="btn sm" onClick={() => tx('Add scene field', () => editProject(x => { x.sceneFields = [...(x.sceneFields || []), { key: 'field-' + ((x.sceneFields || []).length + 1), label: '', kind: 'text' }] }), false)}>Add field</button>}>
+      <Group label="Scene fields" aside={<button className="btn sm" onClick={addField}>Add field</button>}>
         <p className="small muted">Extra properties every scene card has, shown in the card’s property row.</p>
         <div className="set-box pad stack" style={{ gap: 8 }}>
           {fields.map((f, i) => (
             <div key={i} className="row nowrap">
-              <input className="f" value={f.label} placeholder="Field name" aria-label="Field name" onChange={e => setField(i, { label: e.target.value, key: f.key || slug(e.target.value) })} />
+              <input className="f" value={f.label} placeholder="Field name" aria-label="Field name" autoFocus={fresh === f.key} onChange={e => setField(i, { label: e.target.value, key: f.key || slug(e.target.value) })} />
               <select className="f" style={{ width: 130 }} value={f.kind} aria-label="Kind" onChange={e => setField(i, { kind: e.target.value as FieldKind })}>{KINDS.map(k => <option key={k.id} value={k.id}>{k.label}</option>)}</select>
-              {f.kind === 'list' && <input className="f" value={(f.options || []).join(', ')} placeholder="Choices, comma-separated" aria-label="Choices" onChange={e => setField(i, { options: e.target.value.split(',').map(o => o.trimStart()) })} />}
+              {f.kind === 'list' && <Choices options={f.options || []} onChange={options => setField(i, { options })} />}
               <button className="icon-btn" aria-label="Remove field" title="Remove field" onClick={() => tx('Remove scene field', () => editProject(x => { x.sceneFields!.splice(i, 1) }))}><Icon name="trash" size={15} /></button>
             </div>
           ))}
@@ -376,7 +385,7 @@ export function ProviderRow({ p, auth, big }: { p: Provider; auth: ReturnType<ty
   const on = !!ai.status[p]
   const keyBox = <span className="row nowrap" style={{ gap: 6 }}>
     <input className="f" type="password" autoComplete="off" autoFocus value={key} placeholder={p === 'openrouter' ? 'sk-or-…' : 'Your API key'} aria-label={`${providerName(p)} API key`} style={{ width: 200 }} onChange={e => setKey(e.target.value)}
-      onKeyDown={async e => { if (e.key === 'Enter' && key?.trim() && await auth.saveKey(p, key.trim())) setKey(undefined); if (e.key === 'Escape') setKey(undefined) }} />
+      onKeyDown={async e => { if (e.key === 'Enter' && key?.trim() && await auth.saveKey(p, key.trim())) setKey(undefined); if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setKey(undefined) } }} />
     <button className="btn sm pri" disabled={!key?.trim()} onClick={async () => { if (await auth.saveKey(p, key!.trim())) setKey(undefined) }}>Save</button>
     <button className="btn sm ghost" onClick={() => setKey(undefined)}>Cancel</button></span>
   return (

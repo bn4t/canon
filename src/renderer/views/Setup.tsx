@@ -34,7 +34,7 @@ export function Setup({ s, step, onStep }: { s: State; step: string; onStep: (st
   })
   const sample = () => run('sample', () => baseline(sampleRecords() as { kind: Kind; id: string; data: Record<string, unknown> }[]))
   // The template lays out the first stories and chapters; with an existing project (Back from a later step) only the details change.
-  const create1 = () => run('new', () => {
+  const create1 = () => busy ? undefined : run('new', () => {
     if (!s.recs.project) return baseline(templateById(tpl).build(name))
     const { id: _i, kind: _k, ...p } = s.recs.project
     return baseline([{ kind: 'project', id: 'project', data: { ...p, title: name.title.trim() || 'Untitled project', logline: name.logline.trim(), author: name.author.trim() || undefined } }])
@@ -44,7 +44,7 @@ export function Setup({ s, step, onStep }: { s: State; step: string; onStep: (st
     const st = getState(), sc = stories(st).map(x => list(st, 'scene').filter(y => y.story === x.id).sort((a, b) => a.order - b.order)[0]).find(Boolean)
     if (sc) return go('scene/' + sc.id) // the template made one
     let id = ''
-    tx('First scene', () => { const st = create('story', { title: 'Untitled story', order: 1, form: 'prose', premise: '', beats: [] }); id = create('scene', newScene(st, 1, { title: 'Untitled scene' })) }, false)
+    tx('First scene', () => { const st = create('story', { title: 'Untitled story', order: 1, form: 'prose', premise: '', beats: [] }); id = create('scene', newScene(st, 1)) }, false)
     go('scene/' + id)
   })
   const sketch = () => finish(() => { const t = typeIds(getState()).includes('character') ? 'character' : typeIds(getState())[0]; let id = ''; tx('New character', () => { id = create('entity', newEntityData(t, 'New ' + typeDef(getState(), t).one.toLowerCase())) }, false); go('world/' + id) })
@@ -79,7 +79,7 @@ export function Setup({ s, step, onStep }: { s: State; step: string; onStep: (st
           <label className="field"><span className="lbl">Logline</span><textarea className="f" value={name.logline} placeholder="The whole project in one sentence (optional)" onChange={e => setName({ ...name, logline: e.target.value })} /></label>
           <label className="field"><span className="lbl">Author</span><input className="f" value={name.author} placeholder="For the title page when you export (optional)" onChange={e => setName({ ...name, author: e.target.value })} /></label>
           {!s.recs.project && <div className="field"><span className="lbl">Start from</span><TemplatePicker value={tpl} onChange={setTpl} /></div>}
-          <div className="setup-foot"><button className="btn ghost" onClick={() => onStep('')}>Back</button><span className="grow" /><button className="btn pri" disabled={!!busy} onClick={create1}>{busy === 'new' ? 'Creating…' : 'Continue'}</button></div>
+          <div className="setup-foot">{!s.recs.project && <button className="btn ghost" onClick={() => onStep('')}>Back</button>}<span className="grow" /><button className="btn pri" disabled={!!busy} onClick={create1}>{busy === 'new' ? 'Creating…' : 'Continue'}</button></div>
         </div>}
 
         {cur === 2 && <div className="setup-card">

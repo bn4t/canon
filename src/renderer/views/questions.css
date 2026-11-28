@@ -1,12 +1,19 @@
 /* Questions: an inbox and one detail pane. Pick an answer → see what changes → apply. */
 .qs-page { flex: 1; display: flex; align-items: flex-start; min-height: 0 }
 .qs-list { flex: 0 0 372px; width: 372px; border-right: 1px solid var(--line); display: flex; flex-direction: column; position: sticky; top: var(--bar-h); height: calc(100vh - var(--bar-h)); overflow-y: auto; background: var(--bg) }
-.qs-lh { display: flex; align-items: center; gap: 8px; padding: 14px 16px 10px; position: sticky; top: 0; background: var(--bg); z-index: 1 }
+.qs-lh { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 14px 16px 10px; position: sticky; top: 0; background: var(--bg); z-index: 1 }
 .qs-lh .chip { height: 24px }
-.qs-item { display: grid; gap: 6px; padding: 14px 16px 14px 13px; border-top: 1px solid var(--line); border-left: 3px solid transparent; text-decoration: none; color: inherit }
+.qs-item { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; padding: 14px 16px 14px 13px; border-top: 1px solid var(--line); border-left: 3px solid transparent; text-decoration: none; color: inherit }
 .qs-item:hover { background: var(--hover) }
 .qs-item.on { background: var(--panel); border-left-color: var(--accent) }
 .qs-item.done { opacity: .6 }
+/* a narrow list: long names and labels end in an ellipsis instead of widening the column */
+.qs-item > .row { min-width: 0 }
+.qs-item .chip { min-width: 0; overflow: hidden }
+.qs-item .chip .clip { min-width: 0 }
+.qs-item .tag { flex: none }
+.qs-lh .seg { max-width: 100%; overflow-x: auto }
+.qs-stale { display: flex; align-items: center; gap: 8px; padding: 7px 14px; font-size: 12.5px; color: var(--warn); background: var(--warn-soft) }
 .qs-item p { font-size: 13.5px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden }
 .qs-none { padding: 18px 16px; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line) }
 .qs-det { flex: 1; min-width: 0; max-width: 820px; padding: 26px 36px 48px; display: grid; gap: 16px; align-content: start; grid-template-columns: minmax(0, 1fr) }

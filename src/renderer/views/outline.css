@@ -93,6 +93,9 @@ button.ol-chip:hover { border-color: color-mix(in srgb, var(--ink) 20%, var(--li
 .ol-table td { font-size: 13px }
 .ol-table tr.click { cursor: default }
 .ol-table tr.over td { box-shadow: inset 0 2px 0 var(--accent) }
+.ol-card.dragging, .ol-table tr.dragging { opacity: .45 }
+.ol-table tr.ol-endrow td { padding: 10px 12px; border: 1px dashed var(--line2); color: var(--faint); font-size: 12px; text-align: center }
+.ol-table tr.ol-endrow.over td { border-color: var(--accent); color: var(--accent-ink); background: var(--accent-tint) }
 .ol-name { min-width: 160px }
 .ol-name b { font: 500 15px/1.3 var(--f-prose) }
 .ol-num { font-variant-numeric: tabular-nums; white-space: nowrap }

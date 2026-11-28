@@ -25,6 +25,8 @@ import { ProjectsHost } from './views/Projects.tsx'
 import { ExportHost } from './views/Export.tsx'
 
 const VIEWS = ['home', 'scene', 'story', 'text', 'collection', 'world', 'timeline', 'knowledge', 'questions', 'research', 'find']
+/** Views whose second route part names one record. */
+const RECORD_VIEWS = ['scene', 'story', 'text', 'collection', 'world', 'timeline', 'knowledge', 'questions', 'research']
 /** Pass a command to whichever screen handles it; true when nothing did (no listener called preventDefault). */
 export const command = (cmd: string) => dispatchEvent(new CustomEvent('canon:command', { detail: cmd, cancelable: true }))
 /** Settings used to be a page with tabs. */
@@ -60,6 +62,23 @@ export function App() {
     else if (!VIEWS.includes(view)) replaceRoute('home')
   }, [view, a, b, s.loaded, !!s.recs.project]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (view === 'scene' && get(s, a, 'scene')) store('canon.last', JSON.stringify({ id: a, at: Date.now() })) }, [view, a]) // eslint-disable-line react-hooks/exhaustive-deps
+  // The record on screen, as last rendered: after an undo removes it, its parent story is gone from state too.
+  const shown = useRef<{ id: string; kind: string; story?: string }>(undefined)
+  const rec = a ? s.recs[a] : undefined
+  if (rec) shown.current = { id: rec.id, kind: rec.kind, story: (rec as { story?: string }).story }
+  // Undoing a create can take away what the route shows: move to the place that held it rather than "Not found".
+  useEffect(() => {
+    const on = () => {
+      const st = getState(), [v, x] = location.hash.slice(1).split('/').map(decodeURIComponent)
+      if (!x || !RECORD_VIEWS.includes(v)) return
+      if (v === 'collection' ? (project(st).collections || []).some(c => c.id === x) : st.recs[x]) return
+      const r = shown.current?.id === x ? shown.current : undefined
+      const story = r?.story && get(st, r.story, 'story') ? r.story : undefined
+      replaceRoute(r?.kind === 'scene' || r?.kind === 'section' ? (story ? 'story/' + story : 'home') : ['world', 'timeline', 'knowledge', 'questions', 'research'].includes(v) ? v : 'home')
+    }
+    addEventListener('canon:undone', on)
+    return () => removeEventListener('canon:undone', on)
+  }, [])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -209,6 +228,7 @@ function commands(s: State, view: string, a?: string): Hit[] {
 function Palette({ s, onClose, onAsk }: { s: State; onClose: () => void; onAsk: (q: string) => void }) {
   const [q, setQ] = useState('')
   const [i, setI] = useState(0)
+  const results = useRef<HTMLDivElement>(null)
   const ai = useAI()
   const [view, a] = location.hash.slice(1).split('/')
   const hits = useMemo(() => {
@@ -218,6 +238,8 @@ function Palette({ s, onClose, onAsk }: { s: State; onClose: () => void; onAsk: 
     return [...search(s, q), ...cmd.filter(c => c.title.toLowerCase().includes(t.replace(/^[/>]/, '')))]
   }, [s, q, view, a])
   const total = hits.length + (q.trim() ? 1 : 0)
+  // Arrow keys can move the highlight past the scrolled list (the Ask row sits outside it).
+  useEffect(() => { results.current?.querySelectorAll('.res')[i]?.scrollIntoView({ block: 'nearest' }) }, [i, hits])
   const pick = (n: number, beside = false) => { if (n < hits.length) { const h = hits[n]; if (beside && h.id) openReference(h.id); else h.run(); onClose() } else if (q.trim()) { if (aiReady(ai)) onAsk(q); else { onClose(); openSettings('assistant') } } }
   return (
     <div className="overlay" onMouseDown={onClose}>
@@ -229,7 +251,7 @@ function Palette({ s, onClose, onAsk }: { s: State; onClose: () => void; onAsk: 
             else if (e.key === 'ArrowUp') { e.preventDefault(); setI(x => Math.max(x - 1, 0)) }
             else if (e.key === 'Enter') pick(i, e.altKey)
           }} />
-        <div className="results">
+        <div className="results" ref={results}>
           {!q.trim() && <div className="lbl" style={{ padding: '6px 10px 2px' }}>Commands</div>}
           {hits.map((h, n) => (
             <button key={n} className={'res' + (n === i ? ' on' : '')} onMouseEnter={() => setI(n)} onClick={e => pick(n, e.altKey)}>

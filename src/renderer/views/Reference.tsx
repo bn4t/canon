@@ -51,7 +51,16 @@ export function ReferencePane({ s, id }: { s: State; id: string }) {
   const [picking, setPicking] = useState(false)
   const [view, main] = useHash()
   const drag = useRef<{ x: number; w: number } | null>(null)
-  useEffect(() => setPicking(false), [id])
+  // What was shown here before, for Back: following a chip replaces the pane's contents.
+  const [trail, setTrail] = useState<string[]>([])
+  const shown = useRef(id), back = useRef(false)
+  useEffect(() => {
+    setPicking(false)
+    if (shown.current && shown.current !== id && !back.current) setTrail(t => [...t.filter(x => x !== shown.current), shown.current].slice(-20))
+    back.current = false; shown.current = id
+  }, [id])
+  const prev = trail.filter(x => s.recs[x] && x !== id).pop()
+  const goBack = () => { if (!prev) return; back.current = true; setTrail(t => t.slice(0, t.lastIndexOf(prev))); openReference(prev) }
   useEffect(() => { const f = () => setW(x => clampW(x)); addEventListener('resize', f); return () => removeEventListener('resize', f) }, [])
   const rec = id ? s.recs[id] : undefined
   const pick = !id || picking
@@ -66,6 +75,7 @@ export function ReferencePane({ s, id }: { s: State; id: string }) {
         onDoubleClick={() => { setW(W.def); store('canon.ref.w', String(W.def)) }} />
       <header className="pagehead ref-head">
         {pick ? <b className="grow">Open beside</b> : <>
+          {prev && <button className="icon-btn" title={`Back to ${titleOf(s, prev)}`} aria-label="Back" onClick={goBack}><Icon name="left" /></button>}
           <button className="ref-title grow" title="Show something else here" onClick={() => setPicking(true)}>
             <span className="lbl">{refKind(s, id) || 'Deleted'}</span><b className="clip">{rec ? titleOf(s, id) : 'Not found'}</b><Icon name="down" size={12} />
           </button>

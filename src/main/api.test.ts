@@ -75,3 +75,43 @@ test('AI streams NDJSON deltas and reports upstream errors', async () => {
   const nokey = await lines(await api(req('POST', '/api/ai', { provider: 'opencode-go', model: 'm', prompt: 'x' })))
   assert.match(nokey[0].e, /No key/)
 })
+
+test('AI tool calls: sent in each provider’s format, collected from the stream, and reported when a model has none', async () => {
+  const dir = tmp()
+  writeFileSync(join(dir, 'auth.json'), JSON.stringify({ openrouter: { key: 'k' } }))
+  const bodies: Record<string, unknown>[] = []
+  const sse = (lines: string[]) => new Response(lines.map(l => `data: ${l}\n\n`).join(''), { status: 200 })
+  let refuse = false
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const b = JSON.parse(String(init.body)); bodies.push(b)
+    if (refuse && b.tools) return new Response('{"error":{"message":"No endpoints found that support tool use"}}', { status: 404 })
+    if (b.tools) return sse([
+      JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'read', arguments: '{"id":' } }] } }] }),
+      JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"sc1"}' } }] } }] }), '[DONE]'])
+    return sse([JSON.stringify({ choices: [{ delta: { content: 'ok' } }] }), '[DONE]'])
+  }) as typeof fetch
+  const api = createApi({ store: new Store(join(dir, 'c.db')), dataDir: dir, host: host(), fetchImpl })
+  const lines = async (r: Response) => (await r.text()).trim().split('\n').map(l => JSON.parse(l))
+  const tools = [{ name: 'read', description: 'Read', parameters: { type: 'object' } }]
+  assert.deepEqual(await lines(await api(req('POST', '/api/ai', { provider: 'openrouter', model: 'm', prompt: 'Hi', tools }))), [{ c: [{ id: 'c1', name: 'read', args: '{"id":"sc1"}' }], raw: [] }])
+  assert.deepEqual(bodies[0].tools, [{ type: 'function', function: tools[0] }])
+  // The next round carries the call and its result.
+  await lines(await api(req('POST', '/api/ai', { provider: 'openrouter', model: 'm', messages: [
+    { role: 'user', content: 'Hi' }, { role: 'assistant', content: '', calls: [{ id: 'c1', name: 'read', args: '{}' }] }, { role: 'tool', id: 'c1', content: 'text' }] })))
+  assert.deepEqual(bodies[1].messages, [{ role: 'user', content: 'Hi' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] }, { role: 'tool', tool_call_id: 'c1', content: 'text' }])
+  refuse = true
+  assert.deepEqual(await lines(await api(req('POST', '/api/ai', { provider: 'openrouter', model: 'm', prompt: 'Hi', tools }))), [{ e: 'm can\'t call functions', notools: true }], 'says so, for the renderer to ask without tools')
+})
+
+test('readSSE collects Responses-API function calls with their reasoning', async () => {
+  const { readSSE } = await import('./ai.ts')
+  const ev = (o: object) => `data: ${JSON.stringify(o)}\n\n`
+  const body = new Response([
+    ev({ type: 'response.output_item.done', item: { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'enc' } }),
+    ev({ type: 'response.output_item.done', item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'search', arguments: '{"query":"bell"}' } }),
+    ev({ type: 'response.completed' })].join('')).body!
+  const out = await readSSE(body, true, () => {})
+  assert.deepEqual(out.calls, [{ id: 'call_1', name: 'search', args: '{"query":"bell"}' }])
+  assert.deepEqual(out.raw, [{ type: 'reasoning', summary: [], encrypted_content: 'enc' }, { type: 'function_call', call_id: 'call_1', name: 'search', arguments: '{"query":"bell"}' }])
+})

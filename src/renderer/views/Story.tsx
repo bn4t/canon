@@ -1,17 +1,18 @@
 import './outline.css'
 import { useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import {
-  update, create, remove, tx, get, getState, list, stories, scenesOf, entities, words, project, nameOf, guidesFor, matchScenes, showToast, applyProposal, typeIds, typeDef,
+  update, create, tx, get, getState, list, stories, scenesOf, entities, words, project, nameOf, guidesFor, matchScenes, showToast, applyProposal, typeIds, typeDef,
   eventCode, newScene, newQuestion, newSection, nextOrder, LABELS, statusesOf, statusOf, sectionsOf, flowOf, treeOf, contentsOf, scenesIn, chapterOf,
   type State, type Story, type Scene, type Section, type Proposal, type GuideKind, type Filter, type SceneStatus, type Link, type Collection,
 } from '../store.ts'
 import { completeJSON, useAI, aiReady, modelFor, providerName } from '../ai.ts'
 import { deriveCard, findProblems, normalizeProposal, type FoundQ } from '../prompts.ts'
 import { suggestScenesByBeat } from '../outlinePrompts.ts'
+import { withCanon } from '../tools.ts'
 import { Popover, useJob, JobStatus, go, Bar, Icon, Spark, ConnectPrompt, ProposedChanges, AssistMenu, openSettings, stored, store } from '../ui.tsx'
 import { RecordPicker, GuideRow } from './shared.tsx'
 import { useHashes, builtState, BUILT, buildOne, continuity, placeItems, moveItems, afterSection, intoSection, orderAt, addScene, addSceneIn, addSection, sectionWithContents } from '../scenes.ts'
-import { ItemMenu, toggleInCollection } from './ItemMenu.tsx'
+import { ItemMenu, toggleInCollection, deleteStory, storyCount } from './ItemMenu.tsx'
 
 type Mode = 'board' | 'list'
 type Group = 'chapter' | 'beat' | 'status' | 'label' | 'order'
@@ -44,7 +45,7 @@ async function cardFor(id: string, sig: AbortSignal): Promise<{ p: Proposal; cas
   const s = getState(), sc = get(s, id, 'scene')!, st = get(s, sc.story, 'story')!
   const d = await completeJSON<CardFill>('assist', deriveCard(s, st, sc), sig)
   const set: Record<string, unknown> = {}
-  if (d.title && (!sc.title.trim() || /^(Scene \d+|New scene)$/.test(sc.title))) set.title = d.title
+  if (d.title && (!sc.title.trim() || /^(Scene \d+|New scene|Untitled scene)$/.test(sc.title))) set.title = d.title
   if (d.card) set.card = d.card
   if (d.wants && !sc.wants.trim()) set.wants = d.wants
   if (d.mustLand?.length && !sc.mustLand.length) set.mustLand = d.mustLand
@@ -62,9 +63,10 @@ export function StoryView({ s, storyId }: { s: State; storyId: string }) {
   // Each story keeps its own grouping; a story with chapters opens on its chapters.
   const [group, setGroup] = useState<Group>(() => (stored('canon.outline.group.' + storyId, sectionsOf(s, storyId).length ? 'chapter' : stored('canon.outline.group', 'beat')) as Group))
   const pickGroup = (g: Group) => { setGroup(g); store('canon.outline.group.' + storyId, g); if (g !== 'chapter') store('canon.outline.group', g) }
-  /** A heading just added here: its title field takes focus. */
+  /** A heading just added here: its title field takes focus (once: cleared when it loses focus, so regrouping doesn't select it again). */
   const [fresh, setFresh] = useState<string>()
-  const newChapter = () => setFresh(addSection(storyId, 'chapter'))
+  // Grouped by beat, status or label the board has no chapter headings, so a new one would appear nowhere: show the chapters.
+  const newChapter = () => { if (mode === 'board' && group !== 'chapter') pickGroup('chapter'); setFresh(addSection(storyId, 'chapter')) }
   const [details, setDetails] = useState(() => !scs.length && !st.premise.trim())
   const [cols, setCols] = useState<string[]>(() => stored('canon.outline.cols', 'beat,status,card,words,cast').split(','))
   const hashes = useHashes(s, storyId)
@@ -88,8 +90,10 @@ export function StoryView({ s, storyId }: { s: State; storyId: string }) {
     done(ids.length - errs.length)
     if (errs.length) throw new Error(`${ids.length - errs.length} of ${ids.length} done. These failed and can be retried:\n${errs.join('\n')}`)
   })
-  const suggest = () => job.run('Looking for missing scenes…', async sig => {
-    const out = await completeJSON<Proposal[]>('assist', suggestScenesByBeat(getState(), st), sig)
+  const suggest = () => job.run(ghosts.some(g => g.data?.story === storyId) ? 'Looking for more scenes…' : 'Looking for missing scenes…', async (sig, progress) => {
+    // Suggestions still on the board count as already offered, so asking again brings new ones.
+    const offered = ghosts.filter(g => g.data?.story === storyId).map(g => `${String(g.data?.title || '')}: ${String(g.data?.card || '')}`)
+    const out = await completeJSON<Proposal[]>('assist', suggestScenesByBeat(getState(), st, offered), sig, withCanon(progress))
     const gs = out.filter(p => p.op === 'create' && p.kind === 'scene').map(p => normalizeProposal(getState(), { ...p, data: { ...p.data, story: storyId, status: 'todo' } }))
     setGhosts(g => [...g, ...gs])
     if (!gs.length) job.setErr('No missing scenes: the outline covers the story as it stands.')
@@ -110,9 +114,9 @@ export function StoryView({ s, storyId }: { s: State; storyId: string }) {
     const x = extras.current.get(p.id!)
     if (x) update<'scene'>(p.id!, sc => { sc.cast = [...new Set([...sc.cast, ...x.cast])]; for (const [k, v] of Object.entries(x.links)) sc.links[k] ??= v })
   }), false)
-  const check = () => job.run('Reading the whole story against the canon…', sig => continuity(storyId, sig))
-  const problems = () => job.run('Looking for plot holes and open questions…', async sig => {
-    const out = await completeJSON<FoundQ[]>('check', findProblems(getState(), storyId), sig)
+  const check = () => job.run('Reading the whole story against the canon…', (sig, progress) => continuity(storyId, sig, progress))
+  const problems = () => job.run('Looking for plot holes and open questions…', async (sig, progress) => {
+    const out = await completeJSON<FoundQ[]>('check', findProblems(getState(), storyId), sig, withCanon(progress))
     tx(`Raise ${plural(out.length, 'question')}`, () => {
       for (const f of out) create('question', newQuestion({
         type: (['question', 'hole', 'contradiction'] as const).includes(f.kind) ? f.kind : 'question', text: f.text, by: 'ai',
@@ -141,8 +145,8 @@ export function StoryView({ s, storyId }: { s: State; storyId: string }) {
           <button role="tab" aria-selected={false} title="Read and edit the whole story as one text" onClick={() => go('text/' + storyId)}>Text</button></div>
         <span className="bar-sep" />
         <OutlineAssist st={st} items={items} busy={job.busy} />
-        <button className="btn sm" title="A new scene at the end of the story" onClick={() => (mode === 'list' || group === 'chapter' ? addScene(st) : addIn(st, scs, group, ''))}><Icon name="plus" size={14} />Scene</button>
-        <button className="btn sm" title="A new chapter heading at the end of the story" onClick={newChapter}><Icon name="plus" size={14} />Chapter</button>
+        <button className="btn sm" title="A new scene at the end of the story" aria-label="New scene" onClick={() => (mode === 'list' || group === 'chapter' ? addScene(st) : addIn(st, scs, group, ''))}><Icon name="plus" size={14} /><span className="bl">Scene</span></button>
+        <button className="btn sm" title="A new chapter heading at the end of the story" aria-label="New chapter" onClick={newChapter}><Icon name="plus" size={14} /><span className="bl">Chapter</span></button>
         <span className="bar-sep" />
       </Bar>
       <div className="ol">
@@ -216,16 +220,20 @@ function Details({ s, st, scs, onClose }: { s: State; st: Story; scs: Scene[]; o
   const edit = (fn: (x: Story) => void) => update<'story'>(st.id, fn)
   const scope = 'story:' + st.id
   const used = (b: string) => scs.filter(x => x.beat === b).length
+  // The scenes a beat had when its field took focus follow every keystroke, so clearing the name and typing a new one, or passing
+  // through another beat's name, neither strands them nor merges in that beat's scenes.
+  const beatScenes = useRef<string[]>([])
+  const holdBeat = (b: string) => { beatScenes.current = b ? scs.filter(x => x.beat === b).map(x => x.id) : [] }
   const renameBeat = (i: number, v: string) => {
-    const old = st.beats[i]
     edit(x => { x.beats[i] = v })
-    for (const sc of scs) if (old && sc.beat === old) update<'scene'>(sc.id, x => { x.beat = v })
+    for (const id of beatScenes.current) update<'scene'>(id, x => { x.beat = v })
   }
   const dropBeat = (i: number) => tx(`Remove beat “${st.beats[i]}”`, () => {
     const old = st.beats[i]
     edit(x => { x.beats.splice(i, 1) })
     for (const sc of scs) if (sc.beat === old) update<'scene'>(sc.id, x => { x.beat = '' })
   })
+  const [confirm, setConfirm] = useState(false)
   const moveBeat = (i: number, d: number) => tx('Reorder beats', () => edit(x => { const [b] = x.beats.splice(i, 1); x.beats.splice(i + d, 0, b) }), false)
   return (
     <section className="ol-details" aria-label="Story details">
@@ -237,7 +245,7 @@ function Details({ s, st, scs, onClose }: { s: State; st: Story; scs: Scene[]; o
               {st.beats.map((b, i) => (
                 <span key={i} className="ol-beat">
                   <span className="n">{i + 1}</span>
-                  <input className="inline" value={b} placeholder="Beat name" aria-label={`Beat ${i + 1}`} onChange={e => renameBeat(i, e.target.value)} />
+                  <input className="inline" value={b} placeholder="Beat name" aria-label={`Beat ${i + 1}`} onFocus={() => holdBeat(b)} onChange={e => renameBeat(i, e.target.value)} />
                   {used(b) > 0 && <span className="lbl" style={{ fontWeight: 400 }}>{plural(used(b), 'scene')}</span>}
                   <button className="icon-btn sm" aria-label="Move earlier" disabled={i === 0} onClick={() => moveBeat(i, -1)}><Icon name="left" size={12} /></button>
                   <button className="icon-btn sm" aria-label="Move later" disabled={i === st.beats.length - 1} onClick={() => moveBeat(i, 1)}><Icon name="right" size={12} /></button>
@@ -259,16 +267,14 @@ function Details({ s, st, scs, onClose }: { s: State; st: Story; scs: Scene[]; o
         </div>
       </div>
       <div className="ol-details-f">
-        <span className="small muted grow">{plural(scs.length, 'scene')} · story {stories(s).indexOf(st) + 1} of {stories(s).length} in the project</span>
-        <button className="btn sm ghost danger" onClick={() => {
-          tx(`Delete story “${st.title}” and ${plural(scs.length, 'scene')}`, () => {
-            const ids = new Set(scs.map(x => x.id))
-            for (const n of list(getState(), 'note')) if (ids.has(n.scene)) remove(n.id)
-            for (const x of [...sectionsOf(getState(), st.id), ...scs]) remove(x.id)
-            remove(st.id)
-          })
-          go('home')
-        }}><Icon name="trash" size={14} />Delete story</button>
+        {confirm ? <>
+          <span className="small grow">Delete “{st.title || 'Untitled story'}”{storyCount(s, st.id)}, with its chapters and notes? You can undo this.</span>
+          <button className="btn sm ghost" onClick={() => setConfirm(false)}>Cancel</button>
+          <button className="btn sm danger" onClick={() => deleteStory(st.id)}>Delete story</button>
+        </> : <>
+          <span className="small muted grow">{plural(scs.length, 'scene')} · story {stories(s).indexOf(st) + 1} of {stories(s).length} in the project</span>
+          <button className="btn sm ghost danger" onClick={() => setConfirm(true)}><Icon name="trash" size={14} />Delete story…</button>
+        </>}
       </div>
     </section>
   )
@@ -377,11 +383,14 @@ function chapterFrom(st: Story, id: string) {
 function useMove(onDrop: (id: string, key: string, before?: string) => void) {
   const drag = useRef<string>(undefined)
   const [over, setOver] = useState<string>()
-  const end = () => { drag.current = undefined; setOver(undefined) }
+  /** The scene being dragged, for its faded look (the ref is what the handlers read). */
+  const [dragging, setDragging] = useState<string>()
+  const end = () => { drag.current = undefined; setOver(undefined); setDragging(undefined) }
   const drop = (key: string, before?: string) => { const id = drag.current; end(); if (id && id !== before) onDrop(id, key, before) }
   const card = (id: string, key: string) => ({
     draggable: true,
-    onDragStart: (e: React.DragEvent) => { drag.current = id; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', id) },
+    // Fade it after the browser has taken the drag image, and without re-rendering inside dragstart (which can cancel the drag).
+    onDragStart: (e: React.DragEvent) => { drag.current = id; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', id); setTimeout(() => { if (drag.current === id) setDragging(id) }) },
     onDragOver: (e: React.DragEvent) => { if (drag.current) { e.preventDefault(); e.stopPropagation(); setOver(id) } },
     onDrop: (e: React.DragEvent) => { if (!drag.current) return; e.preventDefault(); e.stopPropagation(); drop(key, id) },
     onDragEnd: end,
@@ -390,7 +399,7 @@ function useMove(onDrop: (id: string, key: string, before?: string) => void) {
     onDragOver: (e: React.DragEvent) => { if (drag.current) { e.preventDefault(); setOver('col:' + key) } },
     onDrop: (e: React.DragEvent) => { if (!drag.current) return; e.preventDefault(); drop(key) },
   })
-  return { card, col, over, setOver, drag, end }
+  return { card, col, over, setOver, drag, end, dragging }
 }
 
 /** Dragging a chapter by its column's grip: before another chapter, into a part, or to the end of the story (onto "+ Chapter"). */
@@ -420,7 +429,7 @@ function useChapterMove(st: Story) {
 }
 
 function Board({ s, st, scs, hashes, group, ghosts, setGhosts, fresh, setFresh }: {
-  s: State; st: Story; scs: Scene[]; hashes: Record<string, string>; group: Group; ghosts: Proposal[]; setGhosts: (g: Proposal[]) => void; fresh?: string; setFresh: (id: string) => void
+  s: State; st: Story; scs: Scene[]; hashes: Record<string, string>; group: Group; ghosts: Proposal[]; setGhosts: (g: Proposal[]) => void; fresh?: string; setFresh: (id?: string) => void
 }) {
   const cols = columns(s, st, scs, group)
   const mv = useMove((id, key, before) => moveScene(st, scs, group, cols, id, key, before))
@@ -469,7 +478,7 @@ function Board({ s, st, scs, hashes, group, ghosts, setGhosts, fresh, setFresh }
         const items = c.items ?? scs.filter(x => group === 'order' || keyOf(s, x, group, st) === c.key)
         const gs = ghosts.filter(g => group === 'order' || ghostKey(g) === c.key)
         const body = <>
-          {items.map(sc => <Card key={sc.id} s={s} sc={sc} n={n.get(sc.id)} hash={hashes[sc.id]} notes={notes[sc.id] || 0} over={mv.over === sc.id} drag={mv.card(sc.id, c.key)} />)}
+          {items.map(sc => <Card key={sc.id} s={s} sc={sc} n={n.get(sc.id)} hash={hashes[sc.id]} notes={notes[sc.id] || 0} over={mv.over === sc.id} dragging={mv.dragging === sc.id} drag={mv.card(sc.id, c.key)} />)}
           {gs.map((g, j) => <Ghost key={'g' + j} g={g} onAdd={() => add(g, ghostKey(g))} onDismiss={() => setGhosts(ghosts.filter(x => x !== g))} />)}
           <button className={'ol-add' + (mv.over === 'col:' + c.key ? ' over' : '')} onClick={() => addIn(st, scs, group, c.key)} {...mv.col(c.key)}>+ Scene</button>
         </>
@@ -484,7 +493,7 @@ function Board({ s, st, scs, hashes, group, ghosts, setGhosts, fresh, setFresh }
               <div className="ol-colh ol-chaph">
                 <span className="ol-grip" title="Drag to move the chapter and its scenes" {...ch.grip(chapter.id)}><Icon name="drag" size={13} /></span>
                 <input className="inline ol-chap-t" ref={el => { if (el) titles.current.set(chapter.id, el); else titles.current.delete(chapter.id) }} value={chapter.title} placeholder="Untitled chapter"
-                  aria-label="Chapter title" autoFocus={fresh === chapter.id} onFocus={e => { if (fresh === chapter.id) e.target.select() }} onChange={e => update<'section'>(chapter.id, x => { x.title = e.target.value })}
+                  aria-label="Chapter title" autoFocus={fresh === chapter.id} onFocus={e => { if (fresh === chapter.id) e.target.select() }} onBlur={() => { if (fresh === chapter.id) setFresh(undefined) }} onChange={e => update<'section'>(chapter.id, x => { x.title = e.target.value })}
                   onKeyDown={e => { if (e.key === 'Enter' || e.key === 'Escape') e.currentTarget.blur() }} />
                 {count}
                 <MoreMenu s={s} id={chapter.id} label="Chapter menu" onRename={() => titles.current.get(chapter.id)?.select()} onCreated={setFresh} />
@@ -529,12 +538,12 @@ function Synopsis({ sec }: { sec: Section }) {
   return <button className={'ol-syn' + (sec.synopsis.trim() ? '' : ' empty')} title={sec.synopsis.trim() ? sec.synopsis : 'What happens in this chapter'} onClick={() => setOpen(true)}>{sec.synopsis.trim() || '+ Synopsis'}</button>
 }
 
-function Card({ s, sc, n, hash, notes, over, drag }: { s: State; sc: Scene; n?: number; hash?: string; notes: number; over?: boolean; drag?: ReturnType<ReturnType<typeof useMove>['card']> }) {
+function Card({ s, sc, n, hash, notes, over, dragging, drag }: { s: State; sc: Scene; n?: number; hash?: string; notes: number; over?: boolean; dragging?: boolean; drag?: ReturnType<ReturnType<typeof useMove>['card']> }) {
   const b = builtState(sc, hash)
   const ready = !sc.pinned && sc.card.trim() && !sc.prose.trim()
   const label = sc.label ? project(s).labels?.[sc.label] || sc.label : undefined
   return (
-    <a className={'ol-card' + (over ? ' over' : '')} href={'#scene/' + sc.id} title={label ? `Label: ${label}` : undefined} {...drag}>
+    <a className={'ol-card' + (over ? ' over' : '') + (dragging ? ' dragging' : '')} href={'#scene/' + sc.id} title={label ? `Label: ${label}` : undefined} {...drag}>
       {sc.label && <span className="stripe" style={{ background: labelColor(sc.label) }} />}
       <span className="ol-card-top"><span className="lbl grow">{n ?? nameOf(s, sc.story)}</span>{sc.pinned && <span className="ol-lock" title="Locked: the assistant won’t redraft it"><Icon name="lock" size={12} />Locked</span>}
         <MoreMenu s={s} id={sc.id} label="Scene menu" className="ol-card-more" /></span>
@@ -607,7 +616,7 @@ function ListTable({ s, scs, hashes, cols, story, withStory, onMove, onRemove, f
   story?: Story
   /** A hand-picked collection: its own order (dragging calls this), and a way to take a scene out. */
   onMove?: (id: string, before?: string) => void; onRemove?: (id: string) => void
-  fresh?: string; setFresh?: (id: string) => void
+  fresh?: string; setFresh?: (id?: string) => void
 }) {
   const all = allColumns(s, hashes, !!withStory)
   const [sort, setSort] = useState<{ id: string; dir: 1 | -1 }>()
@@ -617,6 +626,8 @@ function ListTable({ s, scs, hashes, cols, story, withStory, onMove, onRemove, f
     if (onMove) return onMove(id, before)
     if (!story) return
     const now = getState(), sec = before ? get(now, before, 'section') : undefined
+    // The row after the last one: the very end of the story (inside its last heading, as it reads).
+    if (!before) return moveItems([id], story.id, undefined, `Move “${get(now, id, 'scene')?.title || 'Untitled scene'}” to the end`)
     // Dropped on a heading: into that chapter (at its end) or part (with its own scenes, before its first chapter).
     if (sec) return moveItems([id], story.id, intoSection(now, sec.id), `Move “${get(now, id, 'scene')?.title || 'Untitled scene'}” into “${sec.title || 'Untitled'}”`)
     moveScene(story, scs, 'order', [{ key: '', name: '' }], id, '', before)
@@ -638,7 +649,7 @@ function ListTable({ s, scs, hashes, cols, story, withStory, onMove, onRemove, f
                 <tr key={x.id} className={'ol-secrow' + (part ? ' part' : '') + (mv.over === x.id ? ' into' : '')} onDragOver={onDragOver} onDrop={onDrop}>
                   <td colSpan={span}><div className="ol-sech">
                     <input className="inline" ref={el => { if (el) titles.current.set(x.id, el); else titles.current.delete(x.id) }} value={x.title} placeholder={part ? 'Untitled part' : 'Untitled chapter'}
-                      aria-label={part ? 'Part title' : 'Chapter title'} autoFocus={fresh === x.id} onFocus={e => { if (fresh === x.id) e.target.select() }}
+                      aria-label={part ? 'Part title' : 'Chapter title'} autoFocus={fresh === x.id} onFocus={e => { if (fresh === x.id) e.target.select() }} onBlur={() => { if (fresh === x.id) setFresh?.(undefined) }}
                       onChange={e => update<'section'>(x.id, y => { y.title = e.target.value })} onKeyDown={e => { if (e.key === 'Enter' || e.key === 'Escape') e.currentTarget.blur() }} />
                     <span className="lbl">{plural(n.length, 'scene')}{n.length ? ` · ${n.reduce((t, y) => t + words(y.prose), 0).toLocaleString()} words` : ''}</span>
                     <span className="grow" />
@@ -650,7 +661,7 @@ function ListTable({ s, scs, hashes, cols, story, withStory, onMove, onRemove, f
             }
             const sc = x as Scene
             return (
-              <tr key={sc.id} className={'click' + (mv.over === sc.id ? ' over' : '')} onClick={() => go('scene/' + sc.id)} {...(drag ? mv.card(sc.id, '') : {})}>
+              <tr key={sc.id} className={'click' + (mv.over === sc.id ? ' over' : '') + (mv.dragging === sc.id ? ' dragging' : '')} onClick={() => go('scene/' + sc.id)} {...(drag ? mv.card(sc.id, '') : {})}>
                 {drag && <td className="ol-handle" title="Drag to reorder"><Icon name="drag" size={14} /></td>}
                 <td className="mono faint">{onMove ? i + 1 : withStory ? scenesOf(s, sc.story).indexOf(sc) + 1 : scs.indexOf(sc) + 1}</td>
                 <td className="ol-name"><b>{sc.title || 'Untitled scene'}</b>{sc.pinned && <span className="ol-lock" title="Locked"><Icon name="lock" size={11} /></span>}</td>
@@ -661,7 +672,9 @@ function ListTable({ s, scs, hashes, cols, story, withStory, onMove, onRemove, f
                 </td>
               </tr>
             )
-          })}</tbody>
+          })}
+          {drag && mv.dragging && <tr className={'ol-endrow' + (mv.over === 'col:' ? ' over' : '')} {...mv.col('')}><td colSpan={span}>Drop here to move it to the end</td></tr>}
+          </tbody>
         </table>
       </div>
     </div>
@@ -681,7 +694,7 @@ function CollectionBar({ c }: { c: Collection }) {
   return (
     <Bar>
       <div className="ol-crumb grow"><Icon name={c.ids ? 'list' : 'collection'} size={14} /><b className="clip">{c.name || 'Untitled collection'}</b><span className="lbl">{c.ids ? 'Hand-picked' : 'Smart collection'}</span></div>
-      <button className="btn sm ghost danger" onClick={() => { tx(`Delete collection “${c.name}”`, () => update<'project'>('project', x => { x.collections = x.collections!.filter(y => y.id !== c.id) })); go('home') }}><Icon name="trash" size={14} />Delete</button>
+      <button className="btn sm ghost danger" onClick={() => { tx(`Delete collection “${c.name || 'Untitled collection'}”`, () => update<'project'>('project', x => { x.collections = x.collections!.filter(y => y.id !== c.id) })); go('home') }}><Icon name="trash" size={14} />Delete</button>
       <span className="bar-sep" />
     </Bar>
   )
@@ -700,7 +713,7 @@ function HandPicked({ s, c, cols, setCols }: { s: State; c: Collection; cols: st
       <CollectionBar c={c} />
       <div className="ol">
         <div className="ol-head">
-          <input className="ol-title" value={c.name} placeholder="Untitled collection" aria-label="Collection name" onChange={e => update<'project'>('project', x => { x.collections!.find(y => y.id === c.id)!.name = e.target.value })} />
+          <input className="ol-title" value={c.name} placeholder="Untitled collection" aria-label="Collection name" autoFocus={!c.name} onChange={e => update<'project'>('project', x => { x.collections!.find(y => y.id === c.id)!.name = e.target.value })} />
           <p className="ol-sub">{scs.length ? `${plural(scs.length, 'scene')} you picked, in the order you give them.` : 'Scenes you pick, in the order you give them.'} Taking a scene out leaves it where it is in its story.</p>
           <div className="ol-props">
             <ScenePicker s={s} c={c} />
@@ -743,11 +756,13 @@ function ScenePicker({ s, c, primary }: { s: State; c: Collection; primary?: boo
 /** A smart collection: a saved filter; scenes join and leave as they change. */
 function Smart({ s, c, cols, setCols }: { s: State; c: Collection; cols: string[]; setCols: (c: string[]) => void }) {
   const id = c.id
-  const set = (fn: (f: Filter & { name?: string }) => void, label = 'Edit collection') => tx(label, () => update<'project'>('project', x => {
+  const edit = (fn: (f: Filter & { name?: string }) => void) => update<'project'>('project', x => {
     const col = x.collections!.find(y => y.id === id)!
     const f: Filter & { name?: string } = { ...col.filter, name: col.name }
     fn(f); col.name = f.name || ''; delete f.name; col.filter = f
-  }), false)
+  })
+  // Typing goes straight in (it joins one undo step per pause, like any field); a pick from a chip or menu is its own step.
+  const set = (fn: (f: Filter & { name?: string }) => void, label = 'Edit collection') => tx(label, () => edit(fn), false)
   const f = c.filter
   const hits = matchScenes(s, f)
   const clear = (k: keyof Filter) => <button className="x" aria-label="Clear" onClick={() => set(x => { delete x[k] })}>×</button>
@@ -756,10 +771,10 @@ function Smart({ s, c, cols, setCols }: { s: State; c: Collection; cols: string[
       <CollectionBar c={c} />
       <div className="ol">
         <div className="ol-head">
-          <input className="ol-title" value={c.name} placeholder="Untitled collection" aria-label="Collection name" onChange={e => set(x => { x.name = e.target.value })} />
+          <input className="ol-title" value={c.name} placeholder="Untitled collection" aria-label="Collection name" autoFocus={!c.name} onChange={e => edit(x => { x.name = e.target.value })} />
           <p className="ol-sub">{plural(hits.length, 'scene')} match, and the list updates as you write. A collection never changes the scenes in it.</p>
           <div className="ol-props">
-            <label className="ol-chip ol-q"><span className="k">Text</span><input className="inline" value={f.q || ''} placeholder="contains…" aria-label="Text contains" onChange={e => set(x => { x.q = e.target.value || undefined })} /></label>
+            <label className="ol-chip ol-q"><span className="k">Text</span><input className="inline" value={f.q || ''} placeholder="contains…" aria-label="Text contains" onChange={e => edit(x => { x.q = e.target.value || undefined })} /></label>
             <Popover trigger={o => <span className="ol-chip-wrap"><button className="ol-chip" onClick={o}><span className="k">Story</span>{f.story ? nameOf(s, f.story) : 'Any'}</button>{f.story && clear('story')}</span>}>{close => <>
               <button className="menu-item" onClick={() => { set(x => { x.story = undefined }); close() }}>Any story</button>
               {stories(s).map(x => <button key={x.id} className={'menu-item' + (f.story === x.id ? ' on' : '')} onClick={() => { set(y => { y.story = x.id }); close() }}>{x.title}</button>)}</>}</Popover>
@@ -769,7 +784,7 @@ function Smart({ s, c, cols, setCols }: { s: State; c: Collection; cols: string[
             <Popover trigger={o => <span className="ol-chip-wrap"><button className="ol-chip" onClick={o}><span className="k">Label</span>{f.label ? <><i className="dot" style={{ background: labelColor(f.label) }} />{project(s).labels?.[f.label] || f.label}</> : 'Any'}</button>{f.label && clear('label')}</span>}>{close => <>
               <button className="menu-item" onClick={() => { set(x => { x.label = undefined }); close() }}>Any label</button>
               {LABELS.map(l => <button key={l} className={'menu-item' + (f.label === l ? ' on' : '')} onClick={() => { set(y => { y.label = l }); close() }}><i className="dot" style={{ background: labelColor(l) }} />{project(s).labels?.[l] || l}</button>)}</>}</Popover>
-            <label className="ol-chip ol-q"><span className="k">Tag</span><input className="inline" value={f.tag || ''} placeholder="any" aria-label="Tag" onChange={e => set(x => { x.tag = e.target.value || undefined })} /></label>
+            <label className="ol-chip ol-q"><span className="k">Tag</span><input className="inline" value={f.tag || ''} placeholder="any" aria-label="Tag" onChange={e => edit(x => { x.tag = e.target.value || undefined })} /></label>
             {f.cast ? <span className="ol-chip on"><span className="k">With</span>{nameOf(s, f.cast)}{clear('cast')}</span>
               : <RecordPicker s={s} kinds={['entity']} label="+ With someone or something" onPick={v => set(x => { x.cast = v })} />}
             {f.fact ? <span className="ol-chip on"><span className="k">Shows</span>{nameOf(s, f.fact).slice(0, 40)}{clear('fact')}</span>

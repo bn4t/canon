@@ -1,13 +1,13 @@
 // The text view (#text/<storyOrSectionId>): a whole story, part or chapter as one continuous manuscript you can write in.
 // Each scene keeps its own record; the view lays them end to end with quiet dividers, so revising across scenes reads
 // like the book. Scenes off screen skip layout (content-visibility), so a long story stays quick.
-import { memo, useEffect, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import {
   get, update, create, tx, flowOf, contentsOf, sectionsOf, sectionNumber, partOf, nextOrder, newScene, statusOf, words, nameOf,
   type State, type Scene, type Section, type FlowItem, type Story, type StatusDef,
 } from '../store.ts'
 import { Bar, Icon, go } from '../ui.tsx'
-import { ProseField, Composition, useTypewriter } from './Prose.tsx'
+import { ProseField, Composition, useTypewriter, showCaret } from './Prose.tsx'
 import { exportSelection } from './Export.tsx'
 import './text.css'
 
@@ -23,8 +23,20 @@ export function TextView({ s, id }: { s: State; id: string }) {
   const [focus, setFocus] = useState(false)
   const [fresh, setFresh] = useState<string>()
   const tw = useTypewriter()
+  // Focus mode remounts every field: the caret goes along to the same scene and place, and stays in view.
+  const caret = useRef<{ id: string; i: number }>(undefined)
+  const toggleFocus = () => {
+    const t = document.activeElement as HTMLTextAreaElement | null, id = t?.closest<HTMLElement>('[data-scene]')?.dataset.scene
+    caret.current = id && t?.matches('textarea') ? { id, i: t.selectionStart } : undefined
+    setFocus(f => !f)
+  }
   useEffect(() => {
-    const on = (e: Event) => { if ((e as CustomEvent<string>).detail === 'focus') { e.preventDefault(); setFocus(f => !f) } }
+    const c = caret.current, t = c && document.querySelector<HTMLTextAreaElement>(`[data-scene="${c.id}"] textarea`)
+    if (t) showCaret(t, c.i)
+    caret.current = undefined
+  }, [focus])
+  useEffect(() => {
+    const on = (e: Event) => { if ((e as CustomEvent<string>).detail === 'focus') { e.preventDefault(); toggleFocus() } }
     addEventListener('canon:command', on)
     return () => removeEventListener('canon:command', on)
   }, [])
@@ -44,7 +56,7 @@ export function TextView({ s, id }: { s: State; id: string }) {
     const k = x ? flow.findIndex(y => y.id === x.id) : flow.length - 1, before = flow[k + 1]
     const order = x && before ? (x.order + before.order) / 2 : nextOrder(flow)
     let nid = ''
-    tx('New scene', () => { nid = create('scene', newScene(story.id, order, { title: 'Untitled scene', cast: story.pov ? [story.pov] : [] })) })
+    tx('New scene', () => { nid = create('scene', newScene(story.id, order, { cast: story.pov ? [story.pov] : [] })) })
     setFresh(nid)
   }
   // "+ Scene" closes each chapter (and an empty part); not between a part's heading and its first chapter.
@@ -62,14 +74,14 @@ export function TextView({ s, id }: { s: State; id: string }) {
       {items.map((x, j) => {
         const home = closes(j) ? inSection(j) : undefined
         return <div key={x.id} className="tv-item">
-          {x.kind === 'section' ? <SectionHead s={s} sec={x} top={j === 0} /> : <SceneBlock sc={x} st={statusOf(s, x.status)} fresh={fresh === x.id} tw={tw} />}
+          {x.kind === 'section' ? <SectionHead s={s} sec={x} top={j === 0} /> : <SceneBlock sc={x} st={statusOf(s, x.status)} fresh={fresh === x.id} onSeen={setFresh} tw={tw} />}
           {closes(j) && <button className="tv-add" onClick={() => addAfter(x)} title={home ? `A new scene at the end of ${secName(s, home)}` : 'A new scene at the end'}>
             <Icon name="plus" size={13} />Scene</button>}
         </div>
       })}
     </div>
   )
-  if (focus) return <Composition s={s} words={total} onExit={() => setFocus(false)}>{page}</Composition>
+  if (focus) return <Composition s={s} words={total} onExit={toggleFocus}>{page}</Composition>
   return (
     <div className="tv">
       <Bar>
@@ -83,7 +95,7 @@ export function TextView({ s, id }: { s: State; id: string }) {
           <button className="icon-btn" disabled={!prev} aria-label={`Previous ${sec.type}`} title={prev ? `Previous: ${secName(s, prev)}` : `This is the first ${sec.type}`} onClick={() => prev && go('text/' + prev.id)}><Icon name="left" /></button>
           <button className="icon-btn" disabled={!next} aria-label={`Next ${sec.type}`} title={next ? `Next: ${secName(s, next)}` : `This is the last ${sec.type}`} onClick={() => next && go('text/' + next.id)}><Icon name="right" /></button>
         </>}
-        <button className="icon-btn" title="Focus mode (⇧⌘↵)" aria-label="Focus mode" onClick={() => setFocus(true)}><Icon name="focus" /></button>
+        <button className="icon-btn" title="Focus mode (⇧⌘↵)" aria-label="Focus mode" onClick={toggleFocus}><Icon name="focus" /></button>
         <span className="bar-sep" />
         {sec && <a className="btn sm ghost" href={'#text/' + story.id} title={`All of ${nameOf(s, story.id)}`}>Whole story</a>}
         <a className="btn sm ghost" href={'#story/' + story.id} title="Cards for every scene">Outline</a>
@@ -108,10 +120,10 @@ function SectionHead({ s, sec, top }: { s: State; sec: Section; top: boolean }) 
 }
 
 /** One scene in the flow. Memoised on the record, so typing in one scene doesn't redraw the others. */
-const SceneBlock = memo(function SceneBlock({ sc, st, fresh, tw }: { sc: Scene; st: StatusDef; fresh: boolean; tw: boolean }) {
+const SceneBlock = memo(function SceneBlock({ sc, st, fresh, onSeen, tw }: { sc: Scene; st: StatusDef; fresh: boolean; onSeen: (id: undefined) => void; tw: boolean }) {
   const w = words(sc.prose), title = sc.title.trim() || 'Untitled scene'
   return (
-    <section className={'tv-scene' + (sc.exclude ? ' out' : '')} aria-label={title}>
+    <section className={'tv-scene' + (sc.exclude ? ' out' : '')} aria-label={title} data-scene={sc.id}>
       <div className="tv-div">
         <a className="tv-st" href={'#scene/' + sc.id} title="Open in the scene editor. ⌥-click to open it beside this.">
           <i className="dot" style={{ background: st.color }} title={st.label} /><span className="clip">{title}</span></a>
@@ -119,7 +131,8 @@ const SceneBlock = memo(function SceneBlock({ sc, st, fresh, tw }: { sc: Scene; 
         <span className="tv-rule" />
         <span className="tv-w">{w ? plural(w, 'word') : ''}</span>
       </div>
-      <ProseField className="tv-pf" value={sc.prose} ariaLabel={`Text of ${title}`} autoFocus={fresh} typewriter={tw}
+      {/* A new scene takes the caret once; after that a remount (focus mode) must not jump back to it. */}
+      <ProseField className="tv-pf" value={sc.prose} ariaLabel={`Text of ${title}`} autoFocus={fresh} onFocus={fresh ? () => onSeen(undefined) : undefined} typewriter={tw}
         placeholder={sc.card.trim() ? `Write the scene. The card: ${sc.card.trim()}` : 'Write the scene.'} onChange={v => update<'scene'>(sc.id, x => { x.prose = v })} />
     </section>
   )

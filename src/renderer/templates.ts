@@ -16,7 +16,7 @@ function story(title: string, order: number, shape: string): Rec[] {
   for (const c of shape) {
     if (c === 'P') out.push({ kind: 'section', id: uid('section'), data: { ...newSection(id, o++, { type: 'part', title: `Part ${++parts}` }) } })
     else if (c === 'C') out.push({ kind: 'section', id: uid('section'), data: { ...newSection(id, o++, { title: `Chapter ${++chapters}` }) } })
-    if (c === 'C' || c === 'S') out.push({ kind: 'scene', id: uid('scene'), data: { ...newScene(id, o++, { title: 'Untitled scene' }) } })
+    if (c === 'C' || c === 'S') out.push({ kind: 'scene', id: uid('scene'), data: { ...newScene(id, o++) } })
   }
   return out
 }

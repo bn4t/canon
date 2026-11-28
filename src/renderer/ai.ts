@@ -65,21 +65,34 @@ export function aiReady(st: AIState = ai, job: Job = 'assist') {
 export const anyConnected = (st: AIState = ai) => Object.values(st.status).some(Boolean)
 
 export interface Turn { role: 'user' | 'assistant'; content: string }
-
-/** Stream a completion. `input` is a prompt or a conversation. Calls onText with the accumulated text. */
-export async function complete(job: Job, system: string, input: string | Turn[], onText?: (full: string) => void, signal?: AbortSignal): Promise<string> {
+/** A function the model may call; `run` answers it from the canon (synchronously: the state is in memory). */
+export interface Tool { name: string; description: string; parameters: object; run: (args: Record<string, unknown>) => string; label?: (args: Record<string, unknown>) => string }
+interface Call { id: string; name: string; args: string }
+type Wire = { role: 'user' | 'assistant' | 'tool'; content: string; calls?: Call[]; id?: string; raw?: unknown[] }
+export interface CompleteOptions {
+  /** Functions the model may call before it answers. */
+  tools?: Tool[]
+  /** Says what the model is doing between answers ("Reading Ines Calder…"). */
+  onStep?: (label: string) => void
+  /** Added to the system prompt when the tools are offered: how to use them. */
+  toolHint?: string
+  /** For a model that can't call functions: the context it would have read, added to the system prompt instead. */
+  offline?: () => string
+}
+class NoTools extends Error {}
+async function stream(job: Job, system: string, messages: Wire[], tools: Tool[] | undefined, onText: ((t: string) => void) | undefined, signal?: AbortSignal) {
   const m = modelFor(job)
   if (!m?.model) throw new Error(anyConnected() ? 'No model chosen. Pick one in Settings › Assistant.' : 'No assistant connected. Connect one in Settings › Assistant.')
   const r = await fetch('/api/ai', {
     method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      provider: m.provider, model: m.model, effort: m.provider === 'chatgpt' ? m.effort : undefined, system,
-      ...(typeof input === 'string' ? { prompt: input } : { messages: input }),
+      provider: m.provider, model: m.model, effort: m.provider === 'chatgpt' ? m.effort : undefined, system, messages,
+      tools: tools?.map(t => ({ name: t.name, description: t.description, parameters: t.parameters })),
     }),
   })
   if (!r.ok || !r.body) throw new Error(await r.text())
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader()
-  let buf = '', full = ''
+  let buf = '', full = '', calls: Call[] = [], raw: unknown[] = []
   for (;;) {
     const { value, done } = await reader.read()
     if (done) break
@@ -89,12 +102,44 @@ export async function complete(job: Job, system: string, input: string | Turn[],
     for (const line of lines) {
       if (!line) continue
       const msg = JSON.parse(line)
-      if (msg.e) throw new Error(msg.e)
+      if (msg.e) throw msg.notools ? new NoTools(msg.e) : new Error(msg.e)
+      if (msg.c) { calls = msg.c; raw = msg.raw || []; continue }
       full += msg.t
       onText?.(full)
     }
   }
-  return full
+  return { text: full, calls, raw }
+}
+
+/** Stream a completion. `input` is a prompt or a conversation. Calls onText with the accumulated text.
+ * With tools, the model calls them as many times as it decides to (reading, changing), and its answer is the reply that calls none. Stop (the signal) ends it. */
+export async function complete(job: Job, system: string, input: string | Turn[], onText?: (full: string) => void, signal?: AbortSignal, opts: CompleteOptions = {}): Promise<string> {
+  let tools = opts.tools?.length ? opts.tools : undefined
+  const base = system
+  if (tools && opts.toolHint) system += '\n\n' + opts.toolHint
+  const messages: Wire[] = typeof input === 'string' ? [{ role: 'user', content: input }] : input.map(t => ({ role: t.role, content: t.content }))
+  for (;;) {
+    let out: Awaited<ReturnType<typeof stream>>
+    try { out = await stream(job, system, messages, tools, onText, signal) } catch (e) {
+      if (!(e instanceof NoTools) || !tools) throw e
+      // This model can't look things up: give it the context up front and ask again.
+      tools = undefined
+      system = base + (opts.offline ? '\n\n' + opts.offline() : '')
+      continue
+    }
+    if (!out.calls.length || !tools) return out.text
+    messages.push({ role: 'assistant', content: out.text, calls: out.calls, raw: out.raw })
+    for (const c of out.calls) {
+      const tool = tools.find(t => t.name === c.name)
+      let args: Record<string, unknown> = {}
+      try { args = JSON.parse(c.args || '{}') } catch { /* answered below */ }
+      if (tool?.label) opts.onStep?.(tool.label(args))
+      let result: string
+      try { result = tool ? tool.run(args) : `No function named "${c.name}".` } catch (e) { result = 'Error: ' + (e instanceof Error ? e.message : String(e)) }
+      messages.push({ role: 'tool', id: c.id, content: result })
+    }
+    onText?.('')
+  }
 }
 
 /** Pull the first JSON array/object out of a model reply (models like to wrap it in prose or fences). */
@@ -105,8 +150,8 @@ export function parseJSON<T>(text: string): T {
   return JSON.parse(text.slice(start, end + 1))
 }
 
-export async function completeJSON<T>(job: Job, p: { system: string; prompt: string }, signal?: AbortSignal): Promise<T> {
-  return parseJSON<T>(await complete(job, p.system, p.prompt, undefined, signal))
+export async function completeJSON<T>(job: Job, p: { system: string; prompt: string; offline?: () => string }, signal?: AbortSignal, opts?: CompleteOptions): Promise<T> {
+  return parseJSON<T>(await complete(job, p.system, p.prompt, undefined, signal, { offline: p.offline, ...opts }))
 }
 
 export async function sha256(text: string) {

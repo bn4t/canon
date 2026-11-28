@@ -1,22 +1,22 @@
 import './world.css'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   update, create, remove, tx, list, get, getState, stories, allScenes, entities, typeIds, typeDef, typesOf, project, nameOf, sceneRef, storyLabel, eventCode, plainFacts,
-  guidesFor, questionsAbout, newEntityData, newQuestion, showToast, QKINDS, type State, type Entity, type Proposal, type KState, type GuideKind, type Fact,
+  guidesFor, questionsAbout, isApplied, newEntityData, newQuestion, showToast, QKINDS, type State, type Entity, type Proposal, type GuideKind, type Fact,
 } from '../store.ts'
 import { f, slug } from '../schema.ts'
 import { completeJSON, useAI, aiReady } from '../ai.ts'
 import { fillGaps, draftEntity, findProblems, normalizeProposal, type FoundQ } from '../prompts.ts'
 import { useJob, JobStatus, Popover, go, Bar, Icon, AssistMenu, ProposedChanges, ConnectPrompt, Spark, startInterview, askAssistant, openSettings, type AssistItem } from '../ui.tsx'
 import { ResearchCard, Picture } from './Research.tsx'
+import { withCanon } from '../tools.ts'
 import { PinButton } from './Pinned.tsx'
-import { History, GuideRow, RecordPicker, hrefOf, factCode, avatarColor } from './shared.tsx'
+import { History, GuideRow, RecordPicker, KnowledgeChip, hrefOf, factCode, avatarColor, useListDraft } from './shared.tsx'
 
 // ---------------- small pieces ----------------
 
 const Av = ({ name, big, size }: { name: string; big?: boolean; size?: number }) =>
   <span className={'w-av' + (big ? ' big' : '')} style={{ background: avatarColor(name), ...(size ? { width: size, height: size } : {}) }} aria-hidden="true">{name.trim()[0]?.toUpperCase() || '?'}</span>
-const KLABEL: Record<KState, string> = { '': 'Undecided', knows: 'Knows', almost: 'Almost', believes: 'Believes otherwise', never: 'Never' }
 const firstName = (e: Entity) => e.name.trim().split(/\s+/)[0] || e.name
 const isPerson = (s: State, e: Entity) => e.type === 'character' || /person|people|character/i.test(typeDef(s, e.type).label)
 const castOf = (s: State, id: string) => allScenes(s).filter(sc => sc.cast.includes(id))
@@ -33,8 +33,8 @@ export function newEntity(type: string, name?: string) {
 }
 
 /** Plot holes and contradictions about one record. They land in Questions; a toast links there. */
-async function findProblemsAbout(id: string, signal: AbortSignal) {
-  const out = await completeJSON<FoundQ[]>('check', findProblems(getState(), id), signal)
+async function findProblemsAbout(id: string, signal: AbortSignal, progress?: (l: string) => void) {
+  const out = await completeJSON<FoundQ[]>('check', findProblems(getState(), id), signal, withCanon(progress))
   const name = nameOf(getState(), id)
   if (!out.length) return showToast(`No problems found with ${name}`)
   tx(`Find problems: ${name}`, () => {
@@ -154,8 +154,8 @@ function DraftNew({ s, onClose }: { s: State; onClose: () => void }) {
   const job = useJob()
   const ready = aiReady(useAI())
   const one = typeDef(s, type).one.toLowerCase()
-  const draft = () => job.run(`Drafting a ${one}…`, async sig => {
-    const [p] = await completeJSON<Proposal[]>('assist', draftEntity(getState(), one, text), sig)
+  const draft = () => job.run(`Drafting a ${one}…`, async (sig, progress) => {
+    const [p] = await completeJSON<Proposal[]>('assist', draftEntity(getState(), one, text), sig, withCanon(progress))
     if (!p?.data) throw new Error('The assistant didn’t return a draft. Try a longer description.')
     setProps([normalizeProposal(getState(), { ...p, op: 'create', kind: 'entity', data: { ...p.data, type } })])
   })
@@ -173,7 +173,7 @@ function DraftNew({ s, onClose }: { s: State; onClose: () => void }) {
         <div className="row"><button className="btn sm ai" disabled={!text.trim() || !!job.busy || !ready} onClick={draft}><Spark size={13} />Draft</button></div>
       </>}
       <JobStatus job={job} />
-      <ProposedChanges s={s} items={props} onChange={setProps} applyLabel={() => 'Add to the world'}
+      <ProposedChanges s={s} items={props} onChange={setProps} applyLabel={() => 'Add to the world'} onRetry={draft} busy={!!job.busy}
         onApplied={ps => { const id = ps[0]?.newId; onClose(); if (id) go('world/' + id) }} />
     </section>
   )
@@ -187,25 +187,48 @@ function Sheet({ s, e, layout }: { s: State; e: Entity; layout: (bar: ReactNode,
   const job = useJob()
   const ready = aiReady(useAI())
   const [props, setProps] = useState<Proposal[]>([])
-  const [opts, setOpts] = useState<{ key: string; items: Proposal[]; pick?: number }>()
-  const [idea, setIdea] = useState(false)
-  const [hist, setHist] = useState(false)
+  const [opts, setOpts] = useState<{ key: string; items: Proposal[]; pick?: number; seen?: string[] }>()
   const scenes = castOf(s, e.id)
   const povOf = stories(s).filter(st => st.pov === e.id)
   const blank = !e.summary.trim() && !Object.values(e.fields).some(v => v?.trim()) && !e.notes.trim()
+  // Latched: a blank sheet offers the drafting card, and it stays while you type (it closes on × or once applied).
+  // 'asked' when opened from the menu, so it takes focus; a blank sheet's name field has it instead.
+  const [idea, setIdea] = useState<'' | 'blank' | 'asked'>(blank ? 'blank' : '')
+  const [hist, setHist] = useState(false)
+  const histRef = useRef<HTMLElement>(null)
+  // On a narrow window the rail sits below the sheet: bring History to where it can be seen.
+  useEffect(() => { if (hist) histRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) }, [hist])
+  const changesRef = useRef<HTMLDivElement>(null)
+  // Fresh results from Fill empty fields: scroll them into view, wherever the sheet was scrolled to.
+  const [arrived, setArrived] = useState(0)
+  useEffect(() => { if (arrived) changesRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) }, [arrived])
+  // Which control started the running job, so its progress shows on it.
+  const [what, setWhat] = useState<string>()
+  const start = (w: string, label: string, fn: Parameters<typeof job.run>[1]) => { setWhat(w); return job.run(label, fn).finally(() => setWhat(undefined)) }
+  const doing = (w: string) => !!job.busy && what === w
+  const aka = useListDraft(e.aliases, xs => edit(x => { x.aliases = xs }))
   const empty = def.fields.filter(fd => !e.fields[fd.key]?.trim())
   const extra = Object.keys(e.fields).filter(k => !def.fields.some(x => x.key === k) && e.fields[k]?.trim())
   const person = isPerson(s, e)
-  const fill = () => job.run('Filling empty fields from the canon…', async sig => {
-    const out = perField((await completeJSON<Proposal[]>('assist', fillGaps(getState(), e), sig)).map(p => normalizeProposal(getState(), p)))
+  const fill = () => job.run('Filling empty fields from the canon…', async (sig, progress) => {
+    // Trying again asks for something other than what's still on offer.
+    const before = props.filter(p => !isApplied(getState(), p)).flatMap(p => Object.entries(p.set || {}).map(([k, v]) => `${k.replace('fields.', '')}: ${String(v)}`))
+    const out = perField((await completeJSON<Proposal[]>('assist', fillGaps(getState(), e, undefined, before), sig, withCanon(progress))).map(p => normalizeProposal(getState(), p)))
     setProps(out)
     if (!out.length) job.setErr('Nothing to fill: the canon doesn’t say more about this yet.')
+    else setArrived(n => n + 1)
   })
-  const suggest = (key: string, label: string) => ready ? job.run(`Suggesting a ${label.toLowerCase()}…`, async sig => setOpts({ key, items: await completeJSON<Proposal[]>('assist', fillGaps(getState(), e, key), sig) })) : openSettings('assistant')
-  const problems = () => ready ? job.run(`Looking for problems with ${first}…`, sig => findProblemsAbout(e.id, sig)) : openSettings('assistant')
+  /** Three values for one field; `again` asks for three different ones. */
+  const suggest = (key: string, label: string, again = false) => ready ? start('suggest:' + key, `Suggesting ${label.toLowerCase()}…`, async (sig, progress) => {
+    const seen = again && opts?.key === key ? [...(opts.seen || []), ...opts.items.map(p => String(Object.values(p.set || {})[0] ?? ''))] : []
+    const items = (await completeJSON<Proposal[]>('assist', fillGaps(getState(), e, key, seen), sig, withCanon(progress))).filter(p => Object.values(p.set || {})[0])
+    if (!items.length) throw new Error(`The assistant didn’t suggest a ${label.toLowerCase()}.`)
+    setOpts({ key, items, seen })
+  }) : openSettings('assistant')
+  const problems = () => ready ? start('problems', `Looking for problems with ${first}…`, (sig, progress) => findProblemsAbout(e.id, sig, progress)) : openSettings('assistant')
   const items: (AssistItem | 'sep')[] = [
     { label: 'Fill empty fields', hint: empty.length ? `${empty.length} empty on this sheet, from what the canon already implies` : 'Every field has a value: suggests improvements to thin ones', dest: 'Fields', run: fill },
-    { label: 'Draft with the assistant', hint: `Describe this ${one} in a sentence; it drafts the sheet`, dest: 'Fields', run: () => setIdea(true) },
+    { label: 'Draft with the assistant', hint: `Describe this ${one} in a sentence; it drafts the sheet`, dest: 'Fields', run: () => setIdea('asked') },
     'sep',
     { label: 'Find problems', hint: `Plot holes and contradictions about ${first}`, dest: 'Questions', run: problems },
     ...(person ? [{ label: `Interview ${first}`, hint: 'A conversation in character, in the assistant panel', dest: 'Assistant', run: () => startInterview(e.id), local: true }] : []),
@@ -217,7 +240,7 @@ function Sheet({ s, e, layout }: { s: State; e: Entity; layout: (bar: ReactNode,
       {person && <button className="btn sm" onClick={() => startInterview(e.id)}>Interview {first}</button>}
       <AssistMenu items={items} busy={job.busy} />
       <Popover className="right" trigger={o => <button className="icon-btn" aria-label="More" title="More" onClick={o}><Icon name="more" /></button>}>{close => <>
-        <button className="menu-item" onClick={() => { close(); askAssistant(`What doesn't hold up about ${e.name}?`) }}>Ask the assistant about {first}</button>
+        <button className="menu-item" onClick={() => { close(); askAssistant(`What doesn't hold up about ${e.name}?`) }}>Ask what doesn’t hold up about {first}</button>
         <button className="menu-item" onClick={() => { close(); setHist(true) }}><Icon name="history" size={14} />History</button>
         <div className="menu-sep" />
         <button className="menu-item danger" onClick={() => { close(); tx(`Delete ${e.name}`, () => remove(e.id)); go('world') }}><Icon name="trash" size={14} />Delete {one}</button>
@@ -225,14 +248,14 @@ function Sheet({ s, e, layout }: { s: State; e: Entity; layout: (bar: ReactNode,
       <span className="bar-sep" />
     </Bar>
   )
-  const field = (key: string, label: string, hint: string, value: string, set: (v: string) => void, canSuggest: boolean) => {
+  const field = (key: string, label: string, hint: string, value: string, set: (v: string) => void, canSuggest: boolean, onBlur?: () => void) => {
     const mine = opts?.key === key ? opts : undefined
     return [
       <span key={key + 'k'} className="k" title={hint}>{label}</span>,
       <div key={key + 'v'} className={'v' + (value.trim() ? '' : ' unset')}>
         <div className="row nowrap" style={{ alignItems: 'flex-start', gap: 8 }}>
-          <textarea className="inline" rows={1} value={value} placeholder={hint || '—'} aria-label={label} onChange={ev => set(ev.target.value)} />
-          {canSuggest && !value.trim() && !blank && <button className="btn sm soft w-suggest" disabled={!!job.busy} title={ready ? `Suggest a ${label.toLowerCase()}` : 'Connect an assistant'} onClick={() => suggest(key, label)}><Spark size={12} />Suggest</button>}
+          <textarea className="inline" rows={1} value={value} placeholder={hint || '—'} aria-label={label} onChange={ev => set(ev.target.value)} onBlur={onBlur} />
+          {canSuggest && !value.trim() && !blank && <button className="btn sm soft w-suggest" disabled={!!job.busy} title={ready ? `Suggest a ${label.toLowerCase()}` : 'Connect an assistant'} onClick={() => suggest(key, label)}>{doing('suggest:' + key) ? <span className="spinner" /> : <Spark size={12} />}Suggest</button>}
         </div>
         {mine && <div className="w-opts">
           <span className="lbl">Suggestions for {label.toLowerCase()}</span>
@@ -241,7 +264,9 @@ function Sheet({ s, e, layout }: { s: State; e: Entity; layout: (bar: ReactNode,
               <span className="rad" /><span className="grow"><b>{val}</b>{p.why && <span>{p.why}</span>}</span></button>) })}
           <div className="row">
             <button className="btn sm pri" disabled={mine.pick === undefined} onClick={() => { const v = String(Object.values(mine.items[mine.pick!].set || {})[0] ?? ''); tx(`Set ${label.toLowerCase()}`, () => set(v)); setOpts(undefined) }}>Use this</button>
-            <button className="btn sm ghost" onClick={() => setOpts(undefined)}>None of these</button>
+            <button className="btn sm ghost" onClick={() => setOpts(undefined)}>Close</button>
+            <span className="grow" />
+            <button className="btn sm ghost" disabled={!!job.busy} title="Three different suggestions" onClick={() => suggest(key, label, true)}>{doing('suggest:' + key) ? <span className="spinner" /> : <Icon name="refresh" size={13} />}Try again</button>
           </div>
         </div>}
       </div>,
@@ -253,7 +278,9 @@ function Sheet({ s, e, layout }: { s: State; e: Entity; layout: (bar: ReactNode,
         <div className="row nowrap" style={{ alignItems: 'flex-start', gap: 16 }}>
           <Picture s={s} about={e.id} fallback={<Av name={e.name} big />} />
           <div className="stack grow" style={{ gap: 6 }}>
-            <input className="w-name" value={e.name} aria-label="Name" placeholder="Name" autoFocus={/^New /.test(e.name)} onFocus={ev => { if (/^New /.test(e.name)) ev.target.select() }} onChange={ev => edit(x => { x.name = ev.target.value })} />
+            <textarea className="w-name" rows={1} value={e.name} aria-label="Name" placeholder="Name" autoFocus={/^New /.test(e.name)} onFocus={ev => { if (/^New /.test(e.name)) ev.target.select() }}
+              onKeyDown={ev => { if (ev.key === 'Enter') { ev.preventDefault(); (ev.currentTarget.closest('.w-main')?.querySelector('.w-lead') as HTMLElement | null)?.focus() } }}
+              onChange={ev => edit(x => { x.name = ev.target.value.replace(/\n/g, ' ') })} />
             <div className="row small muted" style={{ gap: 8, fontSize: 13 }}>
               <Popover trigger={o => <button className="w-type-pill" title="Change the type" onClick={o}>{def.one}<Icon name="down" size={11} /></button>}>{close => <>
                 {typeIds(s).map(t => <button key={t} className={'menu-item' + (t === e.type ? ' on' : '')} onClick={() => { close(); if (t !== e.type) tx('Change type', () => edit(x => { x.type = t })) }}>{typeDef(s, t).one}</button>)}
@@ -265,21 +292,21 @@ function Sheet({ s, e, layout }: { s: State; e: Entity; layout: (bar: ReactNode,
           </div>
         </div>
 
-        {(blank || idea) && <Idea s={s} e={e} onClose={blank ? undefined : () => setIdea(false)} />}
+        {idea && <Idea s={s} e={e} focus={idea === 'asked'} onClose={() => setIdea('')} />}
         <textarea className="inline w-lead" value={e.summary} placeholder={`One or two sentences: who or what this ${one} is to the story`} aria-label="Summary" onChange={ev => edit(x => { x.summary = ev.target.value })} />
         <JobStatus job={job} />
 
         <div className="w-fields">
-          {field('aliases', 'Also known as', 'Other names, comma-separated', e.aliases.join(', '), v => edit(x => { x.aliases = v.split(',').map(a => a.trimStart()).filter((a, i, all) => a || i === all.length - 1) }), false)}
+          {field('aliases', 'Also known as', 'Other names, comma-separated', aka.value, aka.onChange, false, aka.onBlur)}
           {def.fields.map(fd => field(fd.key, fd.label, fd.hint || '', e.fields[fd.key] || '', v => edit(x => { x.fields[fd.key] = v }), true))}
           {extra.map(k => field(k, k, '', e.fields[k] || '', v => edit(x => { x.fields[k] = v }), false))}
           {field('notes', 'Notes', 'Anything that doesn’t fit a field', e.notes, v => edit(x => { x.notes = v }), false)}
         </div>
-        <ProposedChanges s={s} items={props} onChange={setProps} />
+        {props.length > 0 && <div ref={changesRef}><ProposedChanges s={s} items={props} onChange={setProps} onRetry={fill} busy={!!job.busy} /></div>}
       </div>
 
       <aside className="w-rail" aria-label="Connections">
-        {hist && <section className="w-card"><div className="w-ch"><b>History</b><button className="x" aria-label="Close history" onClick={() => setHist(false)}>×</button></div><History id={e.id} /></section>}
+        {hist && <section ref={histRef} className="w-card"><div className="w-ch"><b>History</b><button className="x" aria-label="Close history" onClick={() => setHist(false)}>×</button></div><History id={e.id} /></section>}
         <Relations s={s} e={e} />
         <Knows s={s} e={e} />
         <section className="w-card">
@@ -294,7 +321,7 @@ function Sheet({ s, e, layout }: { s: State; e: Entity; layout: (bar: ReactNode,
           {questionsAbout(s, e.id).filter(q => !q.answer && !q.dismissed).map(q => (
             <a key={q.id} className="w-q" href={'#questions/' + q.id}><span className={'tag ' + q.type}>{QKINDS.find(k => k.id === q.type)?.label}</span><span className="w-q-t">{q.text || 'Untitled question'}</span></a>
           ))}
-          <button className="btn sm soft" style={{ alignSelf: 'flex-start' }} disabled={!!job.busy} title={ready ? undefined : 'Connect an assistant'} onClick={problems}><Spark size={12} />Find problems</button>
+          <button className="btn sm soft" style={{ alignSelf: 'flex-start' }} disabled={!!job.busy} title={ready ? undefined : 'Connect an assistant'} onClick={problems}>{doing('problems') ? <><span className="spinner" />Looking…</> : <><Spark size={12} />Find problems</>}</button>
         </section>
       </aside>
     </div>
@@ -302,14 +329,14 @@ function Sheet({ s, e, layout }: { s: State; e: Entity; layout: (bar: ReactNode,
 }
 
 /** Describe this entity; the assistant drafts its fields as proposed changes, one per field. */
-function Idea({ s, e, onClose }: { s: State; e: Entity; onClose?: () => void }) {
+function Idea({ s, e, onClose, focus }: { s: State; e: Entity; onClose: () => void; focus?: boolean }) {
   const [text, setText] = useState('')
   const [props, setProps] = useState<Proposal[]>([])
   const job = useJob()
   const ready = aiReady(useAI())
   const one = typeDef(s, e.type).one.toLowerCase()
-  const draft = () => job.run('Drafting the sheet…', async sig => {
-    const [p] = await completeJSON<Proposal[]>('assist', draftEntity(getState(), one, text), sig)
+  const draft = () => job.run('Drafting the sheet…', async (sig, progress) => {
+    const [p] = await completeJSON<Proposal[]>('assist', draftEntity(getState(), one, text, e.id), sig, withCanon(progress))
     const d = (p?.data || {}) as { name?: string; summary?: string; fields?: Record<string, string> }
     const set: Record<string, unknown> = {}
     if (d.name && d.name !== e.name) set.name = d.name
@@ -320,15 +347,15 @@ function Idea({ s, e, onClose }: { s: State; e: Entity; onClose?: () => void }) 
   })
   return (
     <section className="card tint w-idea" aria-label="Draft with the assistant">
-      <div className="row nowrap"><span className="spark-ic"><Spark size={12} /></span><b className="grow">Draft with the assistant</b>{onClose && <button className="x" aria-label="Close" onClick={onClose}>×</button>}</div>
+      <div className="row nowrap"><span className="spark-ic"><Spark size={12} /></span><b className="grow">Draft with the assistant</b><button className="x" aria-label="Close" onClick={onClose}>×</button></div>
       {!ready && <ConnectPrompt what="draft this sheet" />}
       {!props.length && <>
-        <textarea className="f" value={text} autoFocus={!!onClose} placeholder={`A sentence or two about this ${one}. The assistant drafts the sheet; you keep what you like.`} onChange={ev => setText(ev.target.value)} />
+        <textarea className="f" value={text} autoFocus={focus} placeholder={`A sentence or two about this ${one}. The assistant drafts the sheet; you keep what you like.`} onChange={ev => setText(ev.target.value)} />
         <div className="row"><button className="btn sm ai" disabled={!text.trim() || !!job.busy || !ready} onClick={draft}><Spark size={13} />Draft the sheet</button>
           <span className="small muted">Each field comes back as a proposed change.</span></div>
       </>}
       <JobStatus job={job} />
-      <ProposedChanges s={s} items={props} onChange={setProps} onApplied={() => onClose?.()} />
+      <ProposedChanges s={s} items={props} onChange={setProps} onApplied={onClose} onRetry={draft} busy={!!job.busy} />
     </section>
   )
 }
@@ -349,7 +376,8 @@ function Relations({ s, e }: { s: State; e: Entity }) {
             <Av name={o.name} size={20} />
             <a href={'#world/' + id} className="w-rel-name clip">{o.name}</a>
             <span className="w-rel-how">
-              <input className="inline" value={mine?.label || ''} placeholder={mine ? 'how: sister, owes money to…' : 'add this side'} aria-label={`How ${e.name} relates to ${o.name}`} onChange={ev => setLabel(id, ev.target.value)} />
+              <textarea className="inline" rows={1} data-rel={id} value={mine?.label || ''} placeholder={mine ? 'how: sister, owes money to…' : 'add this side'} aria-label={`How ${e.name} relates to ${o.name}`}
+                onKeyDown={ev => { if (ev.key === 'Enter') { ev.preventDefault(); ev.currentTarget.blur() } }} onChange={ev => setLabel(id, ev.target.value.replace(/\n/g, ' '))} />
               {theirs && <span className="small muted">{firstName(o)} says {theirs.label ? `“${theirs.label}”` : 'related'}</span>}
             </span>
             <span className="lbl" title={mine && theirs ? 'Both directions' : mine ? 'Only on this sheet' : `Only on ${o.name}’s sheet`}>{mine && theirs ? '↔' : mine ? '→' : '←'}</span>
@@ -357,12 +385,12 @@ function Relations({ s, e }: { s: State; e: Entity }) {
           </div>
         )
       })}
-      <RecordPicker s={s} label="+ Relate to…" kinds={['entity']} exclude={[e.id, ...ids]} onPick={id => tx('Add relation', () => edit(x => { x.relations.push({ to: id, label: '' }) }))} />
+      <RecordPicker s={s} label="+ Relate to…" kinds={['entity']} exclude={[e.id, ...ids]} onPick={id => { tx('Add relation', () => edit(x => { x.relations.push({ to: id, label: '' }) })); requestAnimationFrame(() => (document.querySelector(`[data-rel="${id}"]`) as HTMLElement | null)?.focus()) }} />
     </section>
   )
 }
 
-/** What this entity knows. Read-only here: knowledge is edited in Timeline › Knowledge. */
+/** What this entity knows; each state can be changed in place, as in Timeline › Knowledge. */
 function Knows({ s, e }: { s: State; e: Entity }) {
   const facts = list(s, 'fact').filter(x => x.knows[e.id]?.state)
     .sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity) || a.text.localeCompare(b.text))
@@ -370,15 +398,12 @@ function Knows({ s, e }: { s: State; e: Entity }) {
   return (
     <section className="w-card">
       <div className="w-ch"><b>What {firstName(e)} knows</b><a className="small muted" href="#knowledge">Knowledge lens</a></div>
-      {facts.map(x => {
-        const c = x.knows[e.id]
-        return (
-          <a key={x.id} className="w-rr w-link" href={'#knowledge/' + x.id} title={c.note || undefined}>
-            <span className="mono muted">{code(x)}</span><span className="grow clip">{x.text}</span>
-            <span className={'w-state k-' + c.state}>{KLABEL[c.state]}{c.from ? ` · ${shortRef(s, c.from)}` : ''}</span>
-          </a>
-        )
-      })}
+      {facts.map(x => (
+        <div key={x.id} className="w-rr w-know">
+          <a className="w-link grow" href={'#knowledge/' + x.id} title={x.knows[e.id].note || undefined}><span className="mono muted">{code(x)}</span><span className="clip">{x.text}</span></a>
+          <KnowledgeChip s={s} f={x} who={e.id} />
+        </div>
+      ))}
       {!facts.length && <span className="small muted">Nothing decided yet. Set who knows what in <a href="#knowledge">Timeline › Knowledge</a>.</span>}
     </section>
   )
@@ -386,12 +411,13 @@ function Knows({ s, e }: { s: State; e: Entity }) {
 
 function Voice({ s, e, person }: { s: State; e: Entity; person: boolean }) {
   const scope = 'entity:' + e.id, gs = guidesFor(s, scope)
-  const add = (use: GuideKind, title: string) => tx('Add guide', () => { create('guide', { use, scope, title, text: '' }) }, false)
+  const [fresh, setFresh] = useState<string>()
+  const add = (use: GuideKind, title: string) => { let id = ''; tx('Add guide', () => { id = create('guide', { use, scope, title, text: '' }) }, false); setFresh(id) }
   return (
     <section className="w-card">
       <div className="w-ch"><b>Voice and rules</b>{gs.length > 0 && <span className="lbl">{gs.length}</span>}</div>
       <span className="small muted">{person ? `Sent with drafts where ${firstName(e)} is the point of view or in the scene, and used in interviews.` : `Sent with drafts of scenes that include ${e.name}.`}</span>
-      {gs.map(g => <GuideRow key={g.id} g={g} />)}
+      {gs.map(g => <GuideRow key={g.id} g={g} fresh={g.id === fresh} />)}
       <div className="row" style={{ gap: 6 }}>
         {person && <button className="w-dash" onClick={() => add('style', 'Voice')}>+ Voice guide</button>}
         <button className={person ? 'btn sm ghost' : 'w-dash'} onClick={() => add('rule', 'Rule')}>+ Rule</button>
@@ -404,7 +430,9 @@ function Voice({ s, e, person }: { s: State; e: Entity; person: boolean }) {
 
 export function TypesView({ s }: { s: State }) {
   const types = typesOf(s)
-  const set = (label: string, fn: (t: typeof types) => void) => tx(label, () => update<'project'>('project', x => { x.types = structuredClone(x.types || types); fn(x.types) }), false)
+  const edit = (fn: (t: typeof types) => void) => update<'project'>('project', x => { x.types = structuredClone(x.types || types); fn(x.types) })
+  // Typing is plain edits (they group into one undo step); structural changes are labelled steps with an Undo toast.
+  const set = (label: string, fn: (t: typeof types) => void) => tx(label, () => edit(fn))
   const [name, setName] = useState('')
   return (
     <div className="w-types-view">
@@ -414,8 +442,8 @@ export function TypesView({ s }: { s: State }) {
         return (
           <div key={id} className="card w-type">
             <div className="row nowrap" style={{ alignItems: 'flex-end' }}>
-              <label className="field grow"><span className="lbl">One</span><input className="f" value={t.one} onChange={ev => set('Rename type', x => { x[id].one = ev.target.value })} /></label>
-              <label className="field grow"><span className="lbl">Many</span><input className="f" value={t.label} onChange={ev => set('Rename type', x => { x[id].label = ev.target.value })} /></label>
+              <label className="field grow"><span className="lbl">One</span><input className="f" value={t.one} onChange={ev => edit(x => { x[id].one = ev.target.value })} /></label>
+              <label className="field grow"><span className="lbl">Many</span><input className="f" value={t.label} onChange={ev => edit(x => { x[id].label = ev.target.value })} /></label>
               <span className="small muted" style={{ paddingBottom: 8, whiteSpace: 'nowrap' }}>{n} {n === 1 ? 'entry' : 'entries'}</span>
               <button className="btn sm ghost danger" style={{ marginBottom: 3 }} disabled={n > 0} title={n ? 'Move or delete its entries first' : 'Delete this type'} onClick={() => set(`Delete type ${t.label}`, x => { delete x[id] })}>Delete</button>
             </div>
@@ -423,8 +451,8 @@ export function TypesView({ s }: { s: State }) {
             <div className="stack" style={{ gap: 6 }}>
               {t.fields.map((fd, i) => (
                 <div key={fd.key} className="row nowrap" style={{ gap: 6 }}>
-                  <input className="f" style={{ flex: '1 1 150px' }} value={fd.label} aria-label="Field name" onChange={ev => set('Rename field', x => { x[id].fields[i].label = ev.target.value })} />
-                  <input className="f" style={{ flex: '2 1 200px' }} value={fd.hint || ''} placeholder="Hint shown in the empty field" aria-label="Hint" onChange={ev => set('Edit hint', x => { x[id].fields[i].hint = ev.target.value })} />
+                  <input className="f" style={{ flex: '1 1 150px' }} value={fd.label} aria-label="Field name" onChange={ev => edit(x => { x[id].fields[i].label = ev.target.value })} />
+                  <input className="f" style={{ flex: '2 1 200px' }} value={fd.hint || ''} placeholder="Hint shown in the empty field" aria-label="Hint" onChange={ev => edit(x => { x[id].fields[i].hint = ev.target.value })} />
                   <button className="icon-btn sm" disabled={i === 0} title="Move up" aria-label="Move up" onClick={() => set('Move field', x => { const fs = x[id].fields; [fs[i - 1], fs[i]] = [fs[i], fs[i - 1]] })}>↑</button>
                   <button className="x" aria-label="Remove field" title="Remove field" onClick={() => set('Remove field', x => { x[id].fields.splice(i, 1) })}>×</button>
                 </div>

@@ -1,19 +1,20 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import {
   update, create, remove, tx, get, list, getState, stories, scenesOf, nextOrder, showToast, applyProposal, isApplied, pushSnapshot, newScene, newNote, newQuestion,
-  flowOf, contentsOf, newSection, arrange, type State, type Story, type Scene, type Proposal, type Severity, type Link, type FlowItem, type Section,
+  flowOf, contentsOf, newSection, arrange, findPassage, uid, undoRedo, type State, type Story, type Scene, type Proposal, type Severity, type Link, type FlowItem, type Section,
 } from './store.ts'
 import { complete, completeJSON } from './ai.ts'
 import { buildScene, inputHash, directPassage, deriveCard, critiqueScene, continuityCheck } from './prompts.ts'
 import { go } from './ui.tsx'
+import { withCanon } from './tools.ts'
 
 // Scene operations shared by the editor, the outline and the shell. They read fresh state, so they are safe to run in batches.
 
 // ---------------- suggestions: text edits not yet accepted ----------------
 // Local ones (rewrites, drafts, fixes) live here until accepted or rejected; "edit" proposals in chats join them.
 
-/** What a local suggestion is. `whole`: a new draft of the entire text (from the card). */
-export interface SuggestionMeta { whole?: boolean; hash?: string; who?: string; source?: string }
+/** What a local suggestion is. `whole`: a new draft of the entire text (from the card). `key`: stable while it is open (set by addPending). */
+export interface SuggestionMeta { whole?: boolean; hash?: string; who?: string; source?: string; key?: string }
 const pending = new Map<string, Proposal[]>()
 const meta = new WeakMap<Proposal, SuggestionMeta>()
 const subs = new Set<() => void>()
@@ -21,18 +22,24 @@ let ver = 0
 const bump = () => { ver++; subs.forEach(f => f()) }
 /** Open local suggestions for a scene. */
 export const pendingFor = (id: string) => pending.get(id) || []
+/** Add a local suggestion; returns its key. */
 export function addPending(p: Proposal, m: SuggestionMeta = {}) {
-  meta.set(p, m)
+  const key = m.key || uid('sg')
+  meta.set(p, { ...m, key })
   // A new whole-scene draft replaces the previous one.
   const keep = (pending.get(p.id!) || []).filter(x => !(m.whole && meta.get(x)?.whole))
   pending.set(p.id!, [...keep, p]); bump()
+  return key
 }
-export const dropPending = (p: Proposal) => { pending.set(p.id!, (pending.get(p.id!) || []).filter(x => x !== p)); bump() }
+/** Drop a local suggestion; returns it with its meta, so it can be put back. */
+export const dropPending = (p: Proposal) => { pending.set(p.id!, (pending.get(p.id!) || []).filter(x => x !== p)); bump(); return [p, meta.get(p) || {}] as const }
 /** Change what a local suggestion would write ("Edit before accepting"). */
 export const editPending = (p: Proposal, replace: string) => { p.replace = replace; bump() }
 export const usePendingVer = () => useSyncExternalStore(f => (subs.add(f), () => subs.delete(f)), () => ver)
 
 export interface Hunk {
+  /** Stable while the suggestion is open, so UI state (an edit in progress) stays with it when others go. */
+  key: string
   p: Proposal; at: number; reject: () => void; who: string
   /** Where it came from: a conversation's title, a note, a rewrite direction. */
   source?: string
@@ -45,12 +52,13 @@ export interface Hunk {
 export function hunksFor(s: State, sc: Scene): Hunk[] {
   const local = pendingFor(sc.id).map(p => {
     const m = meta.get(p) || {}
-    return { p, at: m.whole ? 0 : sc.prose.indexOf(p.find!), reject: () => dropPending(p), who: m.who || 'Assistant', source: m.source, whole: m.whole, edit: (r: string) => editPending(p, r) } as Hunk
+    return { key: m.key || '', p, at: m.whole ? 0 : findPassage(sc.prose, p.find!, p.at), reject: () => { dropPending(p) }, who: m.who || 'Assistant', source: m.source, whole: m.whole, edit: (r: string) => editPending(p, r) } as Hunk
   })
   const out: Hunk[] = local.filter(h => !h.whole)
   for (const c of list(s, 'chat')) c.messages.forEach((m, i) => (m.proposals || []).forEach((p, j) => {
+    // Keyed by what it changes, not its index: rejecting one shifts the indexes of the rest of the message's proposals.
     if (p.op === 'edit' && p.id === sc.id && !isApplied(s, p)) out.push({
-      p, at: sc.prose.indexOf(p.find!), who: 'Assistant', source: `from “${c.title}”`,
+      key: `${c.id}:${i}:${hash(p.find + '\0' + (p.at ?? ''))}`, p, at: findPassage(sc.prose, p.find!, p.at), who: 'Assistant', source: `from “${c.title}”`,
       reject: () => update<'chat'>(c.id, x => { x.messages[i].proposals = x.messages[i].proposals!.filter((_, k) => k !== j) }),
       edit: r => update<'chat'>(c.id, x => { const q = x.messages[i].proposals?.[j]; if (q) q.replace = r }),
     })
@@ -73,7 +81,21 @@ export function acceptAll(hs: Hunk[]) {
   tx(hs.length === 1 ? 'Accept suggestion' : `Accept ${hs.length} suggestions`, () => { const w = hs.find(h => h.whole); if (w) applyHunk(w); else [...hs].reverse().forEach(applyHunk) })
   hs.forEach(settle)
 }
-export const rejectAll = (hs: Hunk[]) => hs.forEach(h => h.reject())
+/** Reject suggestions, with a toast to take it back: local ones are put back; a chat's are removed in one undo step. */
+export function rejectAll(hs: Hunk[]) {
+  if (!hs.length) return
+  const local = hs.filter(h => pendingFor(h.p.id!).includes(h.p)).map(h => dropPending(h.p))
+  const chat = hs.filter(h => !local.some(([p]) => p === h.p))
+  let after: State['recs'] | undefined
+  if (chat.length) { tx(chat.length === 1 ? 'Reject suggestion' : `Reject ${chat.length} suggestions`, () => chat.forEach(h => h.reject()), false); after = getState().recs }
+  showToast(hs.length === 1 ? 'Rejected the suggestion' : `Rejected ${hs.length} suggestions`, false, { label: 'Undo', run: () => {
+    local.forEach(([p, m]) => addPending(p, m))
+    // The chats' part is an undo step: take it back only while it is still the latest change.
+    if (after && getState().recs === after) void undoRedo(true)
+  } })
+}
+export const reject = (h: Hunk) => rejectAll([h])
+const hash = (t: string) => { let h = 0; for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0; return (h >>> 0).toString(36) }
 
 // ---------------- AI operations (read fresh state; safe to run in batches) ----------------
 
@@ -124,7 +146,7 @@ export async function deriveCardChanges(id: string, signal: AbortSignal): Promis
   const { s, sc, st } = fresh(id)
   const d = await completeJSON<CardFill>('assist', deriveCard(s, st, sc), signal)
   const out: CardFill = {}
-  if (d.title && (!sc.title.trim() || /^(Scene \d+|New scene)$/.test(sc.title)) && d.title !== sc.title) out.title = d.title
+  if (d.title && /^(|Scene \d+|New scene|Untitled scene)$/.test(sc.title.trim()) && d.title !== sc.title) out.title = d.title
   if (d.beat && st.beats.includes(d.beat) && d.beat !== sc.beat) out.beat = d.beat
   if (d.card && d.card !== sc.card) out.card = d.card
   if (d.wants && d.wants !== sc.wants) out.wants = d.wants
@@ -154,13 +176,13 @@ export async function deriveOne(id: string, signal: AbortSignal) {
   if (sc) tx(`Fill card for “${d.title || sc.title}”`, () => applyCardFill(id, d), false)
 }
 
-/** Rewrite prose[start:end] following a direction; the result arrives as a tracked change. */
+/** Rewrite prose[start:end] following a direction; the result arrives as a tracked change (returns its key). */
 export async function direct(id: string, start: number, end: number, direction: string, signal: AbortSignal) {
   const { s, sc, st } = fresh(id)
   const p = directPassage(s, st, sc, start, end, direction)
   const out = (await complete('build', p.system, p.prompt, undefined, signal)).trim()
   if (!out) throw new Error('The model returned no text.')
-  addPending({ op: 'edit', id, find: sc.prose.slice(start, end), replace: out }, { who: 'Rewrite', source: direction.length > 70 ? direction.slice(0, 68) + '…' : direction })
+  return addPending({ op: 'edit', id, find: sc.prose.slice(start, end), replace: out, at: start }, { who: 'Rewrite', source: direction.length > 70 ? direction.slice(0, 68) + '…' : direction })
 }
 
 /** Locate a quoted passage in prose. ponytail: exact, then case-insensitive; paraphrased quotes aren't found. */
@@ -172,29 +194,32 @@ export function locate(prose: string, quote?: string): [number, number] | undefi
   return i < 0 ? undefined : [i, i + q.length]
 }
 
-export async function critique(id: string, signal: AbortSignal) {
+/** Editor's notes on one scene, in the margin. They replace the previous open ones; returns how many came and how many went. */
+export async function critique(id: string, signal: AbortSignal, progress?: (l: string) => void) {
   const { s, sc, st } = fresh(id)
-  const out = await completeJSON<{ topic?: string; text: string; quote?: string }[]>('check', critiqueScene(s, st, sc), signal)
+  const out = await completeJSON<{ topic?: string; text: string; quote?: string }[]>('check', critiqueScene(s, st, sc), signal, withCanon(progress))
+  let replaced = 0
   tx('Get feedback', () => {
-    for (const n of list(getState(), 'note')) if (n.scene === id && n.by === 'ai' && !n.done) remove(n.id) // replace the previous open critique
+    for (const n of list(getState(), 'note')) if (n.scene === id && n.by === 'ai' && !n.done) { remove(n.id); replaced++ } // replace the previous open critique
     for (const n of out) create('note', newNote(id, { by: 'ai', topic: n.topic, text: n.text, quote: n.quote || undefined }))
   }, false)
-  return out.length
+  return { added: out.length, replaced }
 }
 
-export async function continuity(storyId: string, signal: AbortSignal) {
+export async function continuity(storyId: string, signal: AbortSignal, progress?: (l: string) => void) {
   const s = getState(), st = get(s, storyId, 'story')!
-  const out = await completeJSON<{ severity?: Severity; scene?: number; quote?: string; problem: string; fix?: string; canon?: 'hole' | 'contradiction'; about?: string[] }[]>('check', continuityCheck(s, st), signal)
+  const out = await completeJSON<{ severity?: Severity; scene?: number; quote?: string; problem: string; fix?: string; canon?: 'hole' | 'contradiction'; about?: string[] }[]>('check', continuityCheck(s, st), signal, withCanon(progress))
   const ids = scenesOf(getState(), storyId).map(x => x.id)
-  let notes = 0, qs = 0
+  let notes = 0, qs = 0, replaced = 0
   tx('Check continuity', () => {
-    for (const n of list(getState(), 'note')) if (ids.includes(n.scene) && n.by === 'check' && !n.done) remove(n.id)
+    for (const n of list(getState(), 'note')) if (ids.includes(n.scene) && n.by === 'check' && !n.done) { remove(n.id); replaced++ }
     for (const f of out) {
       if (f.canon) { qs++; create('question', newQuestion({ type: f.canon, text: f.problem, about: (f.about || []).filter(x => getState().recs[x]), by: 'check' })) }
       else if (f.scene && ids[f.scene - 1]) { notes++; create('note', newNote(ids[f.scene - 1], { by: 'check', severity: (['critical', 'error', 'warning', 'note'] as const).includes(f.severity!) ? f.severity : 'warning', quote: f.quote, text: f.problem, fix: f.fix })) }
     }
   }, false)
-  showToast(out.length ? `Continuity: ${notes} note${notes === 1 ? '' : 's'} in the margin${qs ? `, ${qs} question${qs === 1 ? '' : 's'} in Questions` : ''}` : 'Continuity: no problems found')
+  const was = replaced ? ` (replacing ${replaced} earlier)` : ''
+  showToast(out.length ? `Continuity: ${notes} note${notes === 1 ? '' : 's'} in the margin${was}${qs ? `, ${qs} question${qs === 1 ? '' : 's'} in Questions` : ''}` : `Continuity: no problems found${replaced ? `; ${replaced} earlier note${replaced === 1 ? '' : 's'} cleared` : ''}`, true)
 }
 
 export function newStory() {
@@ -307,7 +332,7 @@ export function newChapter(st: Story) {
   let id = ''
   tx('New chapter', () => {
     create('section', newSection(st.id, o, { title: `Chapter ${n}` }))
-    id = create('scene', newScene(st.id, o + 1, { title: 'Untitled scene', cast: st.pov ? [st.pov] : [] }))
+    id = create('scene', newScene(st.id, o + 1, { cast: st.pov ? [st.pov] : [] }))
   })
   go('scene/' + id)
 }

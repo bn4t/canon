@@ -11,8 +11,11 @@ The screenshots show the sample project, “Low Tide at Merrow”, which you can
 
 ### Writing
 
-A scene, with its card above the prose and the assistant alongside. The chips at the top of the panel show what the assistant can see.
-Nothing the assistant does changes your work until you accept it: rewrites arrive as suggestions in the text, feedback as margin notes, canon changes as a list to tick.
+A scene, with its card above the prose and the assistant alongside. The chips at the top of the panel show where you are; the assistant starts there.
+The assistant looks things up for itself: it reads sheets, scenes, research and guides, searches the project and lists what exists through function calls,
+for as many steps as it needs, and knows how Canon works. It can also change anything: by default its changes come back for review (rewrites as suggestions
+in the text, feedback as margin notes, canon changes as a list to tick); with "Make changes directly" on, it makes them as it goes, and each reply undoes as one step.
+Every suggestion (a field, answers to a question, missing scenes, facts) can be tried again for different ideas. Models that can't call functions get the canon written into the prompt instead.
 
 Prose is plain text with a little formatting, shown as you type and never hidden: `*italic*`, `**bold**`, `> ` for a block quote, `# ` for a heading,
 `^[a footnote]`, and a line of `* * *` for a scene break. ⌘B, ⌘I and the Format menu add them for you. ⌘F finds and replaces inside the scene.

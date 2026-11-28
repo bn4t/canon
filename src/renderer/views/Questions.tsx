@@ -4,6 +4,7 @@ import {
   type State, type QKind, type Question, type Proposal,
 } from '../store.ts'
 import { completeJSON } from '../ai.ts'
+import { withCanon } from '../tools.ts'
 import { questionOptions, resolveQuestion, normalizeProposal } from '../prompts.ts'
 import { Bar, Popover, Icon, Empty, Diff, JobStatus, useJob, changeRows, go, replaceRoute, ago } from '../ui.tsx'
 import { diffWords } from '../diff.ts'
@@ -40,13 +41,13 @@ export function QuestionsView({ s, focus }: { s: State; focus?: string }) {
     <>
       <Bar>
         <div className="grow" style={{ fontWeight: 500 }}>Questions</div>
-        <AIButton label="Find problems" busy={job.busy} title="Plot holes, contradictions and open questions across the canon" onClick={() => job.run('Looking for problems…', sig => findProblemsInto(undefined, sig).then(() => {}))} />
+        <AIButton label="Find problems" busy={job.busy} title="Plot holes, contradictions and open questions across the canon" onClick={() => job.run('Looking for problems…', (sig, p) => findProblemsInto(undefined, sig, p).then(() => {}))} />
         <button className="btn sm" onClick={() => raise(kind || 'question')}><Icon name="plus" size={14} />Question</button>
         <span className="bar-sep" />
       </Bar>
       {!all.length ? <Empty title="No questions yet">
         <p>This is where the canon gets refined. Raise what you haven’t decided yet, or let the assistant look for plot holes and contradictions. For each one you pick an answer, see what it changes in the canon, then apply it.</p>
-        <div className="row"><button className="btn pri" onClick={() => raise('question')}>Raise a question</button><AIButton label="Find problems" className="btn soft" busy={job.busy} onClick={() => job.run('Looking for problems…', sig => findProblemsInto(undefined, sig).then(() => {}))} /></div>
+        <div className="row"><button className="btn pri" onClick={() => raise('question')}>Raise a question</button><AIButton label="Find problems" className="btn soft" busy={job.busy} onClick={() => job.run('Looking for problems…', (sig, p) => findProblemsInto(undefined, sig, p).then(() => {}))} /></div>
         <JobStatus job={job} />
       </Empty> : (
         <div className="qs-page">
@@ -62,9 +63,9 @@ export function QuestionsView({ s, focus }: { s: State; focus?: string }) {
             {shown.map(q => (
               <a key={q.id} href={'#questions/' + q.id} className={'qs-item' + (q.id === cur?.id ? ' on' : '') + (statusOf(q) !== show ? ' done' : '')}>
                 <span className="row nowrap" style={{ gap: 8 }}><span className={'tag ' + q.type}>{kindLabel(q)}</span>
-                  <span className="lbl" style={{ fontWeight: 400 }}>{statusOf(q) !== 'open' ? (statusOf(q) === 'decided' ? 'Decided' : 'Dismissed') : `${sourceOf(q)} · ${ago(q.at)}`}</span></span>
+                  <span className="lbl clip" style={{ fontWeight: 400 }}>{statusOf(q) !== 'open' ? (statusOf(q) === 'decided' ? 'Decided' : 'Dismissed') : `${sourceOf(q)} · ${ago(q.at)}`}</span></span>
                 <p>{q.text || <span className="faint">Untitled question</span>}</p>
-                {q.about.length > 0 && <span className="row" style={{ gap: 4 }}>{q.about.slice(0, 4).map(id => <span key={id} className="chip">{shortName(s, id)}</span>)}</span>}
+                {q.about.length > 0 && <span className="row" style={{ gap: 4 }}>{q.about.slice(0, 4).map(id => <span key={id} className="chip"><span className="clip">{shortName(s, id)}</span></span>)}</span>}
               </a>
             ))}
             {!shown.length && <p className="qs-none">{show === 'open' ? 'Nothing open. The canon holds up for now.' : `Nothing ${show} yet.`}</p>}
@@ -130,15 +131,17 @@ function Decide({ s, q }: { s: State; q: Question }) {
   const key = (p: Proposal) => JSON.stringify(p)
   const answer = choice === 'own' ? own.trim() : choice !== undefined ? optionText(q.options[choice]) : ''
   const opt = typeof choice === 'number' ? q.options[choice] : undefined
-  const items = useMemo(() => [...(opt?.proposal ? [opt.proposal] : []), ...(worked && worked.for === answer ? worked.items : [])], [opt, worked, answer])
+  // Changes worked out for an earlier answer stay (editing a word shouldn't throw them away), with a way to work them out again.
+  const items = useMemo(() => [...(opt?.proposal ? [opt.proposal] : []), ...(worked?.items || [])], [opt, worked])
+  const stale = !!worked?.items.length && worked.for !== answer
   const picked = items.filter(p => !off.has(key(p)) && !isApplied(s, p))
   const pick = (c: Choice) => { setChoice(c); setOff(new Set()) }
-  const suggest = () => job.run('Thinking of answers…', async sig => {
-    const out = await completeJSON<Question['options']>('assist', questionOptions(getState(), q), sig)
+  const suggest = () => job.run('Thinking of answers…', async (sig, progress) => {
+    const out = await completeJSON<Question['options']>('assist', questionOptions(getState(), get(getState(), q.id, 'question') || q), sig, withCanon(progress))
     tx('Suggest answers', () => update<'question'>(q.id, x => { x.options = [...x.options, ...out.map(o => ({ ...o, proposal: o.proposal ? normalizeProposal(getState(), o.proposal) : undefined }))] }), false)
   })
-  const workOut = () => job.run('Working out what changes…', async sig => {
-    const out = await completeJSON<Proposal[]>('assist', resolveQuestion(getState(), { ...get(getState(), q.id, 'question')!, answer }), sig)
+  const workOut = () => job.run('Working out what changes…', async (sig, progress) => {
+    const out = await completeJSON<Proposal[]>('assist', resolveQuestion(getState(), { ...get(getState(), q.id, 'question')!, answer }), sig, withCanon(progress))
     const ps = out.map(p => normalizeProposal(getState(), p)).filter(p => !opt?.proposal || JSON.stringify(p) !== JSON.stringify(opt.proposal))
     setWorked({ for: answer, items: ps })
     if (!ps.length) job.setErr('Nothing else to change: the canon already says this.')
@@ -173,6 +176,8 @@ function Decide({ s, q }: { s: State; q: Question }) {
           {answer && <AIButton className="btn sm ghost qs-more" label={items.length ? 'Find more changes' : 'Work out what changes'} busy={job.busy && job.busy.startsWith('Working') ? job.busy : undefined} disabled={!!job.busy} onClick={workOut} />}
         </div>
         <div className="changes-box">
+          {stale && answer && <div className="qs-stale"><span className="grow">The answer changed since these were worked out.</span>
+            <button className="btn sm ghost" disabled={!!job.busy} onClick={workOut}><Icon name="refresh" size={13} />Work it out again</button></div>}
           {items.map((p, i) => {
             const done = isApplied(s, p)
             return (

@@ -36,9 +36,19 @@ export interface BookInfo {
 export type ResearchType = 'pdf' | 'image' | 'web' | 'note' | 'audio' | 'video' | 'file'
 export interface Message { role: 'user' | 'assistant'; text: string; proposals?: Proposal[] }
 /** A change the AI suggests; nothing happens until the author applies it. */
-export interface Proposal { op: 'update' | 'create' | 'edit'; id?: string; kind?: Kind; set?: Record<string, unknown>; data?: Record<string, unknown>; why?: string; newId?: string
-  /** op "edit": replace one exact passage of a scene's prose. */
-  find?: string; replace?: string }
+export interface Proposal { op: 'update' | 'create' | 'edit' | 'delete'; id?: string; kind?: Kind; set?: Record<string, unknown>; data?: Record<string, unknown>; why?: string; newId?: string
+  /** op "edit": replace one exact passage of a scene's prose. `at`: where the passage started when it was chosen,
+   * so a phrase that occurs more than once changes in the right place. */
+  find?: string; replace?: string; at?: number }
+
+/** Where an edit's passage is now: at `at` if it is still there, else the occurrence nearest to it. -1 when it's gone. */
+export function findPassage(prose: string, find: string, at?: number) {
+  if (!find) return -1
+  if (at !== undefined && prose.startsWith(find, at)) return at
+  let best = -1
+  for (let i = prose.indexOf(find); i >= 0; i = prose.indexOf(find, i + 1)) { if (best < 0 || Math.abs(i - (at ?? 0)) < Math.abs(best - (at ?? 0))) best = i; if (at === undefined) break }
+  return best
+}
 
 export type QKind = 'question' | 'hole' | 'contradiction'
 export const QKINDS: { id: QKind; label: string; many: string }[] = [
@@ -102,7 +112,8 @@ export interface State {
   error?: string
   recs: Record<string, AnyRec>
   save: 'saved' | 'saving' | 'error'
-  toast?: { text: string; undo?: boolean; action?: { label: string; run: () => void }; at: number }
+  /** `group`: the undo step an Undo button would undo; the button goes once a later change makes it the wrong one. */
+  toast?: { text: string; undo?: boolean; action?: { label: string; run: () => void }; at: number; group?: string }
   /** Records left by an older version of Canon (hidden; the author can remove them). */
   legacy?: { id: string; kind: string; name?: string }[]
 }
@@ -241,6 +252,19 @@ export const guidesFor = (s: State, scope: string, kind?: GuideKind) => list(s, 
 export const bannedPhrases = (s: State) => list(s, 'guide').filter(g => g.use === 'banned').flatMap(g => g.text.split('\n').map(x => x.trim()).filter(Boolean))
 export const notesFor = (s: State, sceneId: string) => list(s, 'note').filter(n => n.scene === sceneId).sort((a, b) => Number(!!a.done) - Number(!!b.done) || b.at.localeCompare(a.at))
 export const openQuestions = (s: State) => list(s, 'question').filter(q => !q.answer && !q.dismissed)
+/** Where a record lives in the app. */
+export function hrefOf(s: State, id: string): string {
+  const r = s.recs[id]
+  if (!r) return ''
+  if (r.kind === 'entity') return 'world/' + id
+  if (r.kind === 'fact') return 'timeline/' + id
+  if (r.kind === 'story') return 'story/' + id
+  if (r.kind === 'scene') return 'scene/' + id
+  if (r.kind === 'question') return 'questions/' + id
+  if (r.kind === 'section') return 'text/' + id
+  if (r.kind === 'research') return 'research/' + id
+  return ''
+}
 export const questionsAbout = (s: State, id: string) => list(s, 'question').filter(q => q.about.includes(id))
 
 /** Scenes matching a collection filter. */
@@ -258,7 +282,7 @@ const newGroup = () => uid('g')
 
 type Change = { kind: Kind; data: Record<string, unknown> | null }
 const queue: { group: string; label: string; changes: Map<string, Change> }[] = []
-let group = newGroup(), groupLabel = '', lastEdit = 0, inTx = false
+let group = newGroup(), groupLabel = '', lastEdit = 0, inTx = false, changeCount = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 let flushing: Promise<void> = Promise.resolve()
 
@@ -269,6 +293,9 @@ function enqueue(id: string, ch: Change) {
   let q = queue[queue.length - 1]
   if (!q || q.group !== group) { q = { group, label: groupLabel, changes: new Map() }; queue.push(q) }
   q.changes.set(id, ch)
+  changeCount++
+  // A toast's Undo undoes the latest step; once something else changes, that is no longer the step it names.
+  if (state.toast?.undo && state.toast.group && state.toast.group !== group) state = { ...state, toast: { ...state.toast, undo: false } }
   clearTimeout(timer)
   timer = setTimeout(flush, 500)
   if (state.save !== 'saving') set({ save: 'saving' })
@@ -326,11 +353,30 @@ export function remove(id: string) {
   emit()
 }
 
+/** Delete a record with what only exists inside it: a story's scenes and headings, a scene's notes. */
+export function removeWithParts(id: string) {
+  const r = state.recs[id]
+  if (!r) return
+  const scenes = r.kind === 'story' ? list(state, 'scene').filter(x => x.story === id).map(x => x.id) : r.kind === 'scene' ? [id] : []
+  for (const n of list(state, 'note')) if (scenes.includes(n.scene)) remove(n.id)
+  if (r.kind === 'story') for (const x of [...list(state, 'section').filter(x => x.story === id), ...list(state, 'scene').filter(x => x.story === id)]) remove(x.id)
+  remove(id)
+}
+
+/** Run changes inside a given undo group: several calls with the same group undo as one step (an assistant reply's changes). */
+export function txIn(groupId: string, label: string, fn: () => void) {
+  group = groupId; groupLabel = label; inTx = true
+  try { fn() } finally { inTx = false; lastEdit = 0 }
+  flush()
+}
+
 /** Group several changes into one labelled undo step, and show an Undo toast. */
 export function tx(label: string, fn: () => void, toast = true) {
   group = newGroup(); groupLabel = label; inTx = true
+  const before = changeCount
   try { fn() } finally { inTx = false; lastEdit = 0 }
-  if (toast) showToast(label, true)
+  if (changeCount === before) return // nothing changed (a card dropped where it was): no step, so no Undo that would undo something else
+  if (toast) set({ toast: { text: label, undo: true, at: Date.now(), group } })
   flush()
 }
 
@@ -433,19 +479,23 @@ export async function baseline(recs: { kind: Kind; id: string; data: Record<stri
 export async function undoRedo(undo: boolean) {
   await flush()
   const r = await fetch(undo ? '/api/undo' : '/api/redo', { method: 'POST' })
-  const { label } = await r.json()
+  const { label, ids } = await r.json() as { label?: string; ids?: string[] }
   await load()
   showToast(label ? `${undo ? 'Undid' : 'Redid'}: ${label}` : `Nothing to ${undo ? 'undo' : 'redo'}`)
+  // The screen may show a record that just went away (undoing a create); the shell moves somewhere sensible.
+  if (ids?.length && typeof dispatchEvent === 'function') dispatchEvent(new CustomEvent('canon:undone', { detail: ids }))
 }
 
 /** Apply an AI proposal. `set` keys may be dotted ("fields.wants"). */
 export function applyProposal(p: Proposal): string | undefined {
   if (p.op === 'edit' && p.id && p.find !== undefined) {
     const sc = get(state, p.id, 'scene')
-    if (!sc || !sc.prose.includes(p.find)) return
-    update<'scene'>(p.id, x => { pushSnapshot(x); x.prose = x.prose.replace(p.find!, p.replace ?? '') })
+    const i = sc ? findPassage(sc.prose, p.find, p.at) : -1
+    if (!sc || i < 0) return
+    update<'scene'>(p.id, x => { pushSnapshot(x); x.prose = x.prose.slice(0, i) + (p.replace ?? '') + x.prose.slice(i + p.find!.length) })
     return p.id
   }
+  if (p.op === 'delete' && p.id && state.recs[p.id]) { removeWithParts(p.id); return p.id }
   if (p.op === 'create' && p.kind && p.data) return create(p.kind, p.data as never, p.newId)
   if (p.op === 'update' && p.id && p.set && state.recs[p.id]) {
     update(p.id, d => {
@@ -465,7 +515,8 @@ export const nextOrder = (xs: { order: number }[]) => (xs.length ? Math.max(...x
 const at = (o: unknown, path: string) => path.split('.').reduce<unknown>((x, k) => (x as Record<string, unknown> | undefined)?.[k], o)
 /** Derived from the canon, so undo/redo keep proposal cards honest. */
 export function isApplied(s: State, p: Proposal) {
-  if (p.op === 'edit') { const pr = get(s, p.id, 'scene')?.prose ?? ''; return !!p.find && !pr.includes(p.find) && pr.includes(p.replace ?? '') }
+  if (p.op === 'edit') { const pr = get(s, p.id, 'scene')?.prose ?? ''; return !!p.find && findPassage(pr, p.find, p.at) < 0 && pr.includes(p.replace ?? '') }
+  if (p.op === 'delete') return !!p.id && !s.recs[p.id]
   if (p.op === 'create') return !!(p.newId && s.recs[p.newId])
   const rec = p.id ? s.recs[p.id] : undefined
   return !!rec && Object.entries(p.set || {}).every(([k, v]) => JSON.stringify(at(rec, k)) === JSON.stringify(v))
@@ -481,7 +532,7 @@ export function pushSnapshot(x: Scene, name?: string) {
 // ---------------- record factories (one place for defaults) ----------------
 
 export const newScene = (story: string, order: number, patch: Partial<Data['scene']> = {}): Data['scene'] =>
-  ({ story, order, title: 'New scene', card: '', wants: '', mustLand: [], beat: '', cast: [], links: {}, prose: '', pinned: false, snapshots: [], status: 'todo', ...patch })
+  ({ story, order, title: '', card: '', wants: '', mustLand: [], beat: '', cast: [], links: {}, prose: '', pinned: false, snapshots: [], status: 'todo', ...patch })
 export const newFact = (patch: Partial<Data['fact']> = {}): Data['fact'] => ({ text: '', detail: '', causes: [], knows: {}, ...patch })
 export const newQuestion = (patch: Partial<Data['question']> = {}): Data['question'] =>
   ({ type: 'question', text: '', about: [], options: [], answer: '', by: 'you', at: new Date().toISOString(), ...patch })

@@ -7,10 +7,10 @@ import { hrefOf } from './shared.tsx'
 import './research.css'
 
 export const isPinned = (s: State, id: string) => (project(s).pins || []).includes(id)
-/** Pin a record to the sidebar, or unpin it. One undo step. */
+/** Pin a record to the sidebar, or unpin it. One undo step; unpinning says so, with Undo (the pin just vanishes otherwise). */
 export function togglePin(id: string) {
   const on = isPinned(getState(), id)
-  tx(on ? `Unpin “${nameOf(getState(), id)}”` : `Pin “${nameOf(getState(), id)}”`, () => update<'project'>('project', x => { x.pins = on ? (x.pins || []).filter(p => p !== id) : [...(x.pins || []), id] }), false)
+  tx(on ? `Unpin “${nameOf(getState(), id)}”` : `Pin “${nameOf(getState(), id)}”`, () => update<'project'>('project', x => { x.pins = on ? (x.pins || []).filter(p => p !== id) : [...(x.pins || []), id] }), on)
 }
 /** A Pin / Pinned toggle for a record's header. */
 export function PinButton({ s, id, small = true }: { s: State; id: string; small?: boolean }) {

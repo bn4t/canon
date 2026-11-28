@@ -26,7 +26,8 @@
 .w-sheet { display: flex; gap: 28px; align-items: flex-start }
 .w-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 16px }
 .w-rail { flex: 0 0 312px; min-width: 0; display: flex; flex-direction: column; gap: 12px }
-.w-name { font: 400 36px/1.1 var(--f-prose); letter-spacing: -.01em; border: 0; background: transparent; outline: none; width: 100%; padding: 0; margin: 0; color: var(--ink) }
+.w-name { font: 400 36px/1.1 var(--f-prose); letter-spacing: -.01em; border: 0; background: transparent; outline: none; width: 100%; padding: 0; margin: 0; color: var(--ink); resize: none; field-sizing: content; text-wrap: balance }
+textarea.w-name { display: block; min-height: 0 }
 .w-name::placeholder { color: var(--faint) }
 .w-lead { font: 400 18px/1.5 var(--f-prose); color: var(--ink) }
 textarea.w-lead { padding: 2px 6px; margin: 0 -6px; border-radius: 6px }
@@ -67,7 +68,9 @@ textarea.w-lead { padding: 2px 6px; margin: 0 -6px; border-radius: 6px }
 .w-rel-how .inline:hover { background: var(--hover) }
 .w-rel-how .small { padding: 0 6px }
 .w-rel .lbl, .w-rel .x { line-height: 24px }
-.w-state { flex: none; height: 20px; padding: 0 7px; border-radius: 10px; font: 500 11.5px/20px var(--f-ui); white-space: nowrap }
+/* what someone knows: the fact links to the lens, the pill edits it in place */
+.w-know > .w-link { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 }
+.w-know .pop-anchor { flex: none; max-width: 45% }
 .w-dash { height: 26px; border: 1px dashed var(--line2); border-radius: 7px; background: transparent; color: var(--muted); font: 500 12.5px/1 var(--f-ui); padding: 0 9px; align-self: flex-start }
 .w-dash:hover { border-color: var(--faint); color: var(--ink) }
 .w-q { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; text-decoration: none; padding: 6px 6px; margin: 0 -6px; border-radius: 6px; font-size: 13px; color: var(--ink) }
